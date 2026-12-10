@@ -1,4 +1,4 @@
-CFLAGS = /nologo /TC /O2 /Oi /GL /GS- /MT /W3 /arch:SSE2 /fp:precise /Z7 /Brepro \
+CFLAGS = /nologo /TC /O2 /Oi /GL /GS /MT /W3 /arch:SSE2 /fp:precise /Z7 /Brepro \
 	/D NDEBUG /D WIN32 /D _WINDOWS /D _CRT_SECURE_NO_WARNINGS /D _CRT_NONSTDC_NO_DEPRECATE \
 	/D KP_OPTIONAL_RAGDOLL /wd4244 /wd4305 /wd4018 /wd4996 /Iinclude /Isrc
 
@@ -53,7 +53,7 @@ $(OBJ)\mp_player_runtime_data.obj: "$(MP_DATA_C)"
 
 $(OUT)\ragdoll.dll: $(DLL_SRCS) $(OBJ)\mp_player_runtime_data.obj
 	cl $(CFLAGS) $(RD_INC) $(RD_DEFS) /Fo$(OBJ)\ /c $(DLL_SRCS)
-	link /nologo /dll /LTCG /OPT:REF /OPT:ICF /DEBUG /INCREMENTAL:NO /Brepro /machine:X86 /safeseh:no \
+	link /nologo /dll /LTCG /OPT:REF /OPT:ICF /DEBUG /INCREMENTAL:NO /RELEASE /DYNAMICBASE /NXCOMPAT /Brepro /machine:X86 /safeseh:no \
 		/pdb:$(OUT)\ragdoll.pdb /out:$@ $(OBJ)\*.obj $(LIBS)
 
 mptest: dirs $(OUT)\ragdoll_mp_test.exe
