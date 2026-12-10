@@ -385,11 +385,12 @@ static int tuning_pair(const cvar_t *value,int signed_vertical,float pair[2])
     if(!(horizontal>=0&&horizontal<=FLT_MAX&&vertical>=(signed_vertical?-FLT_MAX:0)&&vertical<=FLT_MAX))return 0;
     pair[0]=(float)horizontal;pair[1]=(float)vertical;return 1;
 }
-static void weapon_kickscale(int mod,float scale[2])
+static void weapon_kickscale(int mod,int radial,float scale[2])
 {
     const char *name=NULL,*fallback="1";cvar_t *v;float def_h=1,def_v=1;
+    int base_mod=mod&~MOD_FRIENDLY_FIRE;
     scale[0]=scale[1]=1;
-    switch(mod&~MOD_FRIENDLY_FIRE){
+    switch(base_mod){
     case MOD_PISTOL:name="pistol";fallback="20 5";def_h=20;def_v=5;break;
     case MOD_SILENCER:name="silenced_pistol";fallback="15 4";def_h=15;def_v=4;break;
     case MOD_SHOTGUN:case MOD_SSHOTGUN:name="shotgun";fallback="0.27 0.25";def_h=0.27f;def_v=0.25f;break;
@@ -401,6 +402,11 @@ static void weapon_kickscale(int mod,float scale[2])
     case MOD_FLAMETHROWER:name="flamethrower";fallback="0 1";def_h=0;def_v=1;break;
     case MOD_BLACKJACK:name="blackjack";fallback="20 1";def_h=20;def_v=1;break;
     case MOD_CROWBAR:name="crowbar";fallback="15 1";def_h=15;def_v=1;break;
+    default:
+        if(!radial&&base_mod!=MOD_BARREL&&base_mod!=MOD_EXPLOSIVE&&base_mod!=MOD_BOMB){
+            name="tommygun";fallback="20 10";def_h=20;def_v=10;
+        }
+        break;
     }
     scale[0]=def_h;scale[1]=def_v;
     if(!name||!gi.cvar)return;
@@ -414,7 +420,7 @@ void rd_game_sdk_corpse_hit_weapon(edict_t *entity,const float *direction,const 
     rd_corpse_geometry geometry;rd_entity_key key;uint32_t slot=slot_of(entity);
     if(!slot||!services.Hit||kick<=0||(flags&DAMAGE_NO_KNOCKBACK)||!finite_vector(point)||!finite_vector(direction)||
         !rd_game_sdk_corpse_geometry(entity,&geometry)||!identity_at(slot,channel.tick,&key))return;
-    {float scale[2];double horizontal,vertical;weapon_kickscale(mod,scale);
+    {float scale[2];double horizontal,vertical;weapon_kickscale(mod,(flags&DAMAGE_RADIUS)!=0,scale);
         horizontal=(double)kick*scale[0];vertical=(double)kick*scale[1];
         if(horizontal<=FLT_MAX&&vertical>=-FLT_MAX&&vertical<=FLT_MAX&&(horizontal>0||vertical!=0))
             services.Hit(&key,point,direction,(float)horizontal,(float)vertical,(flags&DAMAGE_RADIUS)!=0);}
@@ -455,7 +461,7 @@ uint32_t rd_game_sdk_begin_shot(void){return channel.enabled?channel.death_seque
 void rd_game_sdk_hit_motion_weapon(edict_t *entity,const float *direction,const float *point,int kick,int flags,const float *before,int mod)
 {
     uint32_t slot=slot_of(entity);rd_game_sdk_hit_motion(entity,direction,point,kick,flags,before);
-    if(slot&&fatal_hits[slot].valid){float scale[2];weapon_kickscale(mod,scale);
+    if(slot&&fatal_hits[slot].valid){float scale[2];weapon_kickscale(mod,(flags&DAMAGE_RADIUS)!=0,scale);
         fatal_hits[slot].kickscale=scale[0];fatal_hits[slot].verticalscale=scale[1];}
 }
 void rd_game_sdk_observe_damage(edict_t *entity,edict_t *inflictor,const float *direction,
@@ -577,7 +583,7 @@ void rd_game_sdk_shot(edict_t *shooter,const float *start,const float *end,int k
     }
     memset(&event,0,sizeof event);event.version=RD_BRIDGE_VERSION;event.bytes=sizeof event;
     event.epoch=channel.epoch;event.server_tick=channel.tick;event.death_sequence_limit=mark;
-    {float scale[2];double horizontal,vertical;weapon_kickscale(mod,scale);
+    {float scale[2];double horizontal,vertical;weapon_kickscale(mod,0,scale);
         horizontal=(double)kick*scale[0];vertical=(double)kick*scale[1];
         if(!(horizontal<=FLT_MAX&&vertical>=-FLT_MAX&&vertical<=FLT_MAX&&(horizontal>0||vertical!=0)))return;
         event.kick=(float)horizontal;event.vertical_kick_valid=1;event.vertical_kick=(float)vertical;}

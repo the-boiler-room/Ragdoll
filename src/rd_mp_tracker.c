@@ -1809,7 +1809,7 @@ int rd_mp_bullet_dismember_geometry(
     case RD_MP_WCLASS_FLAME:
         dmg = 0.0f;
         break;
-    default: dmg = 15.0f; break;
+    default: dmg = 16.0f; break;
     }
     if (dmg <= 0.0f)
         return 0;

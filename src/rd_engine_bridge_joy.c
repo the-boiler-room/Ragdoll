@@ -541,9 +541,12 @@ static void joy_resolve_weapon_kick(void *ctx, int weapon, int silenced, int te_
             base_kick = 2.0;
             is_melee = 1;
             wclass = RD_MP_WCLASS_MELEE;
-        } else if (te_type == TE_BLOOD || te_type == TE_BLOOD_POOL) {
-            scale[0] = 1.0f;
-            scale[1] = 0.25f;
+        } else {
+            /* Unrecognized / mod weapons (e.g. Crash sniper) inherit tommygun impact values. */
+            name = "tommygun";
+            fallback = "20 10";
+            base_kick = 2.0;
+            wclass = RD_MP_WCLASS_TOMMYGUN;
         }
         break;
     }
@@ -2635,13 +2638,11 @@ void rd_joy_muzzleflash(int entnum, const float origin[3], const float angles[3]
 
 void rd_joy_bullet_impact(int te_type, const float pos[3], const float dir[3], int has_dir)
 {
-    double fallback_kick = 12.0;
+    double fallback_kick = 2.0;
     if (!wanted() || !runtime || !mp_tracker_ready || sp_game_active)
         return;
     if (te_type == TE_SHOTGUN)
         fallback_kick = 50.0;
-    else if (te_type == TE_BLOOD || te_type == TE_BLOOD_POOL)
-        fallback_kick = 24.0;
     else if (te_type == TE_IMPACT_CONCUSSION)
         fallback_kick = 2.0;
     rd_mp_queue_bullet_impact(&mp_tracker, te_type, pos, dir, has_dir, fallback_kick, g_host.client_time_sec());
