@@ -1,0 +1,56 @@
+#ifndef RD_KP_CONSTANTS_H
+#define RD_KP_CONSTANTS_H
+
+/* Kingpin 1.21 protocol & engine constants shared with ragdoll.dll without importing engine headers. */
+#define MAX_QPATH 64
+#define MAX_CLIENTS 256
+#define CVAR_ARCHIVE 1
+
+#define CONTENTS_SOLID 1
+#define CONTENTS_WINDOW 2
+#define MASK_SOLID (CONTENTS_SOLID | CONTENTS_WINDOW)
+
+#define RF_MINLIGHT 1
+#define RF_FULLBRIGHT 8
+#define RF_OVERBRIGHT (1 << 17)
+#define RF2_DIR_LIGHTS 1024
+
+#define EV_PLAYER_TELEPORT 22
+#define EV_OTHER_TELEPORT 23
+
+#define MZ_MACHINEGUN 1
+#define MZ_SHOTGUN 2
+#define MZ_CHAINGUN1 3
+#define MZ_CHAINGUN2 4
+#define MZ_CHAINGUN3 5
+#define MZ_ROCKET 7
+#define MZ_GRENADE 8
+#define MZ_LOGIN 9
+#define MZ_LOGOUT 10
+#define MZ_RESPAWN 11
+#define MZ_SSHOTGUN 13
+#define MZ_ITEMRESPAWN 15
+#define MZ_PISTOL 19
+#define MZ_BLACKJACK_SWING 20
+#define MZ_BLACKJACK_HIT 21
+#define MZ_SPISTOL 22
+#define MZ_PISTOL_DAMAGE_MOD 23
+#define MZ_CROWBAR_SWING 24
+#define MZ_CROWBAR_HIT 25
+#define MZ_BARMACHINEGUN 26
+#define MZ_BARMACHINEGUN2 27
+
+#define TE_BLOOD 2
+#define TE_SHOTGUN 5
+#define TE_EXPLOSION2 7
+#define TE_ROCKET_EXPLOSION 8
+#define TE_GRENADE_EXPLOSION 9
+#define TE_ROCKET_EXPLOSION_WATER 19
+#define TE_GRENADE_EXPLOSION_WATER 20
+#define TE_BLOOD_POOL 42
+#define TE_CONCUSSION_EXPLOSION 45
+#define TE_CONCUSSION_EXPLOSION_WATER 46
+#define TE_IMPACT_CONCUSSION 52
+#define TE_CONCUSSION_EXPLOSION_BIG 56
+
+#endif

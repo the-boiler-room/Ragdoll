@@ -1,0 +1,13 @@
+build-opt/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.map
+*.res
+*.rsp
+__pycache__/
+*.pyc

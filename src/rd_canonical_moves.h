@@ -1,0 +1,17 @@
+/* Original SDK move, transport clip ID, and optional test selector.
+ * Repeated X-macro include. The SDK remains the source of the default choice. */
+RD_CANONICAL_MOVE(RD_RIG_RUNT,1,1,runt_move_death1)
+RD_CANONICAL_MOVE(RD_RIG_RUNT,3,2,runt_move_death2)
+RD_CANONICAL_MOVE(RD_RIG_RUNT,4,3,runt_move_death3)
+RD_CANONICAL_MOVE(RD_RIG_RUNT,5,4,runt_move_death4)
+RD_CANONICAL_MOVE(RD_RIG_RUNT,6,5,runt_move_death5)
+RD_CANONICAL_MOVE(RD_RIG_RUNT,2,6,runt_move_crch_death1)
+RD_CANONICAL_MOVE(RD_RIG_RUNT,8,7,runt_move_crch_death2)
+RD_CANONICAL_MOVE(RD_RIG_FEMALE,1,1,bitch_move_death1)
+RD_CANONICAL_MOVE(RD_RIG_FEMALE,3,2,bitch_move_death2)
+RD_CANONICAL_MOVE(RD_RIG_FEMALE,4,3,bitch_move_death3)
+RD_CANONICAL_MOVE(RD_RIG_FEMALE,5,4,bitch_move_death4)
+RD_CANONICAL_MOVE(RD_RIG_FEMALE,6,5,bitch_move_death5)
+RD_CANONICAL_MOVE(RD_RIG_FEMALE,2,6,bitch4_move_crch_dth1)
+RD_CANONICAL_MOVE(RD_RIG_FEMALE,8,7,bitch4_move_crch_dth2)
+RD_CANONICAL_MOVE(RD_RIG_FEMALE,10,8,bitch4_move_crch_dth4)
