@@ -3310,6 +3310,193 @@ static void test_mp_charging_stop_and_separate_impactscales(void)
     free(mdx[2].raw);
 }
 
+static void test_mp_charging_shootback_pointblank_and_unmatched_blood(void)
+{
+    const char *mnames[3] = {"players/male_thug/head.mdx", "players/male_thug/legs.mdx", "players/male_thug/body.mdx"};
+    test_mdx_t mdx[3];
+    uint32_t inv3[3] = {0u, 0u, 0u};
+
+    CHECK(load_mdx(mnames[0], &mdx[0]) && load_mdx(mnames[1], &mdx[1]) && load_mdx(mnames[2], &mdx[2]),
+        "loaded male_thug MDX for charging shootback / point-blank / unmatched blood tests");
+
+    /* 1. Charging enemy firing back (-X) at high impactscale=5.0 must NOT self-match and fly toward shooter */
+    {
+        rd_runtime *r = create_test_runtime(10.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        float org0[3] = {148.0f, 0.0f, 24.0f}, org1[3] = {124.0f, 0.0f, 24.0f}, org2[3] = {100.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 180.0f, 0.0f};
+        float shooter[3] = {0.0f, 0.0f, 44.0f}, shoot_ang[3] = {0.0f, 0.0f, 0.0f};
+        float hit_pt[3] = {86.0f, 0.0f, 42.0f};
+        double lin[3] = {0}, angv[3] = {0};
+        int has_rd = 0;
+
+        apply_real_game_impulses(r);
+        rd_runtime_set_impactscale(r, 5.0);
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+
+        rd_mp_begin_snapshot(&t, 99u, 9.9);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org0, org0[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 9.9);
+
+        rd_mp_begin_snapshot(&t, 100u, 10.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org1, org1[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 10.0);
+
+        rd_mp_record_muzzle_ex(&t, 1, shooter, shoot_ang, 1 /* MZ_MACHINEGUN */, 0, 1, 0, 10.1);
+        rd_mp_record_muzzle_ex(&t, 2, org2, ang, 1 /* MZ_MACHINEGUN */, 0, 0, 0, 10.1);
+        rd_mp_queue_bullet_impact(&t, 2 /* TE_BLOOD */, hit_pt, NULL, 0, 2.0, 10.1);
+        rd_mp_flush_impacts(&t, r, 10.1);
+
+        rd_mp_begin_snapshot(&t, 101u, 10.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, org2, org2[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.impact_valid == 1 && ev.impact_direction[0] > 0.9f,
+            "charging enemy shooting back does not self-match own muzzle");
+        CHECK(spawn_from_binding(r, &b, &ev, mnames, mdx, 231), "spawned shootback ragdoll");
+        rd_runtime_release_horizontal(r, &ev.key);
+        rd_mp_end_snapshot(&t, r, 10.1);
+        CHECK(rd_runtime_body_motion(r, &b.key, 0, lin, angv) && lin[0] > 5.0,
+            "charging enemy shooting back knocks +X away at impactscale=5.0");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 2. Nose-to-nose charging shootback (equidistant 14u from both slots so rematch excludes slot 2) */
+    {
+        rd_runtime *r = create_test_runtime(20.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        float org0[3] = {76.0f, 0.0f, 24.0f}, org1[3] = {52.0f, 0.0f, 24.0f}, org2[3] = {28.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 180.0f, 0.0f};
+        float p1_org[3] = {0.0f, 0.0f, 24.0f}, p1_ang[3] = {0.0f, 0.0f, 0.0f};
+        float shooter[3] = {0.0f, 0.0f, 46.0f};
+        float hit_pt[3] = {14.0f, 0.0f, 42.0f};
+        double lin[3] = {0}, angv[3] = {0};
+        int has_rd = 0;
+
+        apply_real_game_impulses(r);
+        rd_runtime_set_impactscale(r, 5.0);
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+
+        rd_mp_begin_snapshot(&t, 199u, 19.9);
+        rd_mp_observe_alive(&t, 1u, p1_org, p1_ang, 19.9);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org0, org0[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 19.9);
+
+        rd_mp_begin_snapshot(&t, 200u, 20.0);
+        rd_mp_observe_alive(&t, 1u, p1_org, p1_ang, 20.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org1, org1[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 20.0);
+
+        rd_mp_record_muzzle_ex(&t, 1, shooter, p1_ang, 1 /* MZ_MACHINEGUN */, 0, 1, 0, 20.1);
+        rd_mp_record_muzzle_ex(&t, 2, org2, ang, 1 /* MZ_MACHINEGUN */, 0, 0, 0, 20.1);
+        rd_mp_queue_bullet_impact(&t, 2 /* TE_BLOOD */, hit_pt, NULL, 0, 2.0, 20.1);
+        rd_mp_flush_impacts(&t, r, 20.1);
+
+        rd_mp_begin_snapshot(&t, 201u, 20.1);
+        rd_mp_observe_alive(&t, 1u, p1_org, p1_ang, 20.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, org2, org2[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.impact_valid == 1 && ev.impact_direction[0] > 0.9f,
+            "nose-to-nose shootback re-matches shooter muzzle excluding victim slot");
+        CHECK(spawn_from_binding(r, &b, &ev, mnames, mdx, 231), "spawned nose-to-nose ragdoll");
+        rd_runtime_release_horizontal(r, &ev.key);
+        rd_mp_end_snapshot(&t, r, 20.1);
+        CHECK(rd_runtime_body_motion(r, &b.key, 0, lin, angv) && lin[0] > 5.0,
+            "nose-to-nose shootback knocks +X away at impactscale=5.0");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 3. Point-blank predicted-eye overshoot (along = -8) uses shooter's forward aim, never flipped -X */
+    {
+        rd_runtime *r = create_test_runtime(30.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        float org0[3] = {96.0f, 0.0f, 24.0f}, org1[3] = {72.0f, 0.0f, 24.0f}, org2[3] = {48.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 180.0f, 0.0f};
+        float shooter[3] = {40.0f, 0.0f, 44.0f}, shoot_ang[3] = {0.0f, 0.0f, 0.0f};
+        float hit_pt[3] = {32.0f, 0.0f, 42.0f};
+        double lin[3] = {0}, angv[3] = {0};
+        int has_rd = 0;
+
+        apply_real_game_impulses(r);
+        rd_runtime_set_impactscale(r, 5.0);
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+
+        rd_mp_begin_snapshot(&t, 299u, 29.9);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org0, org0[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 29.9);
+
+        rd_mp_begin_snapshot(&t, 300u, 30.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org1, org1[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 30.0);
+
+        rd_mp_record_muzzle_ex(&t, 1, shooter, shoot_ang, 1 /* MZ_MACHINEGUN */, 0, 1, 0, 30.1);
+        rd_mp_queue_bullet_impact(&t, 2 /* TE_BLOOD */, hit_pt, NULL, 0, 2.0, 30.1);
+        rd_mp_flush_impacts(&t, r, 30.1);
+
+        rd_mp_begin_snapshot(&t, 301u, 30.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, org2, org2[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.impact_valid == 1 && ev.impact_direction[0] > 0.9f,
+            "point-blank predicted-eye overshoot uses shooter forward aim (+X)");
+        CHECK(spawn_from_binding(r, &b, &ev, mnames, mdx, 231), "spawned point-blank overshoot ragdoll");
+        rd_runtime_release_horizontal(r, &ev.key);
+        rd_mp_end_snapshot(&t, r, 30.1);
+        CHECK(rd_runtime_body_motion(r, &b.key, 0, lin, angv) && lin[0] > 5.0,
+            "point-blank overshoot pushes enemy +X away at impactscale=5.0");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 4. Unmatched TE_BLOOD with no muzzles must not inject fake +X impact_delta at impactscale=5.0 */
+    {
+        rd_runtime *r = create_test_runtime(40.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        float org0[3] = {148.0f, 0.0f, 24.0f}, org1[3] = {124.0f, 0.0f, 24.0f}, org2[3] = {100.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 180.0f, 0.0f};
+        float hit_pt[3] = {100.0f, 0.0f, 42.0f};
+        int has_rd = 0;
+
+        apply_real_game_impulses(r);
+        rd_runtime_set_impactscale(r, 5.0);
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+
+        rd_mp_begin_snapshot(&t, 399u, 39.9);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org0, org0[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 39.9);
+
+        rd_mp_begin_snapshot(&t, 400u, 40.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org1, org1[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 40.0);
+
+        rd_mp_queue_bullet_impact(&t, 2 /* TE_BLOOD */, hit_pt, NULL, 0, 2.0, 40.1);
+        rd_mp_flush_impacts(&t, r, 40.1);
+        CHECK(t.recent_hits[(t.hit_cursor - 1u) % RD_MP_RECENT_HIT_CAP].dir_valid == 0,
+            "unmatched TE_BLOOD with no muzzle marks dir_valid=0");
+
+        rd_mp_begin_snapshot(&t, 401u, 40.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, org2, org2[2], ang, 0.0f, inv3, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.impact_valid == 0 && fabsf(ev.velocity[0]) <= 240.1f,
+            "unmatched TE_BLOOD does not apply fake impact_delta at impactscale=5.0");
+        rd_mp_end_snapshot(&t, r, 40.1);
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    free(mdx[0].raw);
+    free(mdx[1].raw);
+    free(mdx[2].raw);
+}
+
 int main(void)
 {
     test_all_mp_models_and_clips();
@@ -3343,6 +3530,7 @@ int main(void)
     test_mp_gunshot_grounded_vs_sp_tuning();
     test_mp_carrier_wall_stop_explosion_and_zero_kick();
     test_mp_charging_stop_and_separate_impactscales();
+    test_mp_charging_shootback_pointblank_and_unmatched_blood();
 
     if (g_fails == 0) {
         printf("ragdoll_mp_test: ALL PASSED\n");

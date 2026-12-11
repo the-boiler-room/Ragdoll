@@ -1010,6 +1010,10 @@ void rd_mp_end_snapshot(rd_mp_tracker *t, rd_runtime *r, double now)
     }
 }
 
+static const rd_mp_muzzle *match_muzzle_for_impact_ex(const rd_mp_tracker *t, const float pos[3],
+    uint32_t packet_seq, int has_packet_seq, double now, int exclude_entnum);
+static void compute_muzzle_ray_dir(const rd_mp_muzzle *m, const float pos[3], float ray_dir[3]);
+
 static int should_prefer_hit(const rd_mp_recent_hit *cand, float cand_dist,
     const rd_mp_recent_hit *best, float best_dist)
 {
@@ -1141,7 +1145,8 @@ int rd_mp_observe_entity(
             float vcenter[3] = {origin[0], origin[1], origin[2] + 18.0f};
             float prev_vcenter[3] = {s->origin[0], s->origin[1], s->origin[2] + 18.0f};
             int has_prev = (s->active && vec3_dist(origin, s->origin) < 160.0f);
-            const rd_mp_recent_hit *best_rh = NULL;
+            const rd_mp_recent_hit *best_rh = NULL, *best_rh_orig = NULL;
+            rd_mp_recent_hit best_rh_storage;
             float best_dist = 1e30f;
             int stale_bodyque = (!is_player && (max_clients <= 0 || slot_num > (uint32_t)max_clients) &&
                 modelindex == 255 && frame > (int)clip->first_frame + 2);
@@ -1207,8 +1212,36 @@ int rd_mp_observe_entity(
                         if (d > 96.0f)
                             continue;
                     }
-                    if (should_prefer_hit(rh, d, best_rh, best_dist)) {
+                    if (!rh->radial && (!rh->dir_valid || rh->shooter_entnum == (int)slot_num)) {
+                        const rd_mp_muzzle *m2 = match_muzzle_for_impact_ex(
+                            t, rh->point, rh->packet_seq, 1, rh->time, (int)slot_num);
+                        rd_mp_recent_hit cand;
+                        rd_mp_weapon_kick wk2;
+                        if (!m2)
+                            continue;
+                        resolve_weapon_kick(t, m2->weapon, m2->silenced, rh->te_type, rh->fallback_kick, &wk2);
+                        if (wk2.base_kick <= 0.0)
+                            continue;
+                        cand = *rh;
+                        compute_muzzle_ray_dir(m2, rh->point, cand.dir);
+                        cand.kick = wk2.base_kick;
+                        cand.kickscale = wk2.kickscale;
+                        cand.verticalscale = wk2.verticalscale;
+                        cand.weapon = m2->weapon;
+                        cand.weapon_class = wk2.weapon_class;
+                        cand.is_shotgun = wk2.is_shotgun;
+                        cand.shooter_dist = vec3_dist(rh->point, m2->origin);
+                        cand.shooter_entnum = m2->entnum;
+                        cand.dir_valid = 1;
+                        if (should_prefer_hit(&cand, d, best_rh, best_dist)) {
+                            best_rh_storage = cand;
+                            best_rh = &best_rh_storage;
+                            best_rh_orig = rh;
+                            best_dist = d;
+                        }
+                    } else if (should_prefer_hit(rh, d, best_rh, best_dist)) {
                         best_rh = rh;
+                        best_rh_orig = rh;
                         best_dist = d;
                     }
                 }
@@ -1352,15 +1385,17 @@ int rd_mp_observe_entity(
                                 uint32_t k;
                                 for (k = 0u; k < RD_MP_RECENT_HIT_CAP && group < 0; ++k) {
                                     const rd_mp_recent_hit *rh = &t->recent_hits[k];
-                                    if (!rh->valid || rh->radial || rh == best_rh)
+                                    const float *pdir;
+                                    if (!rh->valid || rh->radial || rh == best_rh_orig)
                                         continue;
                                     if (rh->packet_seq != best_rh->packet_seq && fabs(rh->time - best_rh->time) > 0.05)
                                         continue;
                                     if (vec3_dist(rh->point, vcenter) > 96.0f && vec3_dist(rh->point, origin) > 96.0f)
                                         continue;
+                                    pdir = (rh->dir_valid && rh->shooter_entnum != (int)slot_num) ? rh->dir : best_rh->dir;
                                     for (j = 0; j < 3u; ++j) {
-                                        rstart[j] = rh->point[j] - rh->dir[j] * 24.0f;
-                                        rend[j] = rh->point[j] + rh->dir[j] * 32.0f;
+                                        rstart[j] = rh->point[j] - pdir[j] * 24.0f;
+                                        rend[j] = rh->point[j] + pdir[j] * 32.0f;
                                     }
                                     if (rd_corpse_trace(&geom, rstart, rend, 2.5f, &cap_idx, &frac, nrm)) {
                                         int pg = part_subobj_to_group(geom.capsules[cap_idx].part, geom.capsules[cap_idx].subobject);
@@ -1699,8 +1734,98 @@ void rd_mp_refresh_muzzle(rd_mp_tracker *t, int entnum, const float origin[3], c
     }
 }
 
-static const rd_mp_muzzle *match_muzzle_for_impact(const rd_mp_tracker *t, const float pos[3],
-    uint32_t packet_seq, int has_packet_seq, double now)
+static int find_live_hit_slot(const rd_mp_tracker *t, const float pos[3], double now)
+{
+    uint32_t i;
+    int best_slot = -1;
+    float best_d = 1e30f, second_d = 1e30f;
+
+    if (!t || !t->slots || !pos)
+        return -1;
+
+    for (i = 1u; i < t->slot_capacity; ++i) {
+        const rd_mp_slot_state *s = &t->slots[i];
+        float dt, d, cand;
+        float vcenter[3], eorg[3], evcenter[3], norg[3], nvcenter[3];
+        if (!s->active || s->has_actor || fabs(now - s->last_seen_time) > 0.35)
+            continue;
+        dt = (float)(now - s->last_seen_time);
+        if (dt < 0.0f) dt = 0.0f;
+        if (dt > 0.15f) dt = 0.15f;
+        vcenter[0] = s->origin[0];
+        vcenter[1] = s->origin[1];
+        vcenter[2] = s->origin[2] + 18.0f;
+        eorg[0] = s->origin[0] + s->velocity[0] * dt;
+        eorg[1] = s->origin[1] + s->velocity[1] * dt;
+        eorg[2] = s->origin[2] + s->velocity[2] * dt;
+        evcenter[0] = eorg[0];
+        evcenter[1] = eorg[1];
+        evcenter[2] = eorg[2] + 18.0f;
+        norg[0] = s->origin[0] + s->velocity[0] * 0.1f;
+        norg[1] = s->origin[1] + s->velocity[1] * 0.1f;
+        norg[2] = s->origin[2] + s->velocity[2] * 0.1f;
+        nvcenter[0] = norg[0];
+        nvcenter[1] = norg[1];
+        nvcenter[2] = norg[2] + 18.0f;
+
+        d = vec3_dist(pos, s->origin);
+        cand = vec3_dist(pos, vcenter); if (cand < d) d = cand;
+        cand = vec3_dist(pos, eorg); if (cand < d) d = cand;
+        cand = vec3_dist(pos, evcenter); if (cand < d) d = cand;
+        cand = vec3_dist(pos, norg); if (cand < d) d = cand;
+        cand = vec3_dist(pos, nvcenter); if (cand < d) d = cand;
+
+        if (d < best_d) {
+            second_d = best_d;
+            best_d = d;
+            best_slot = (int)i;
+        } else if (d < second_d) {
+            second_d = d;
+        }
+    }
+
+    if (best_slot > 0 && best_d <= 40.0f && (second_d > 40.0f || best_d + 16.0f <= second_d))
+        return best_slot;
+    return -1;
+}
+
+static void compute_muzzle_ray_dir(const rd_mp_muzzle *m, const float pos[3], float ray_dir[3])
+{
+    float dx = pos[0] - m->origin[0];
+    float dy = pos[1] - m->origin[1];
+    float dz = pos[2] - m->origin[2];
+    float len = sqrtf(dx * dx + dy * dy + dz * dz);
+    float along = dx * m->dir[0] + dy * m->dir[1] + dz * m->dir[2];
+
+    if (len > 1.0f && along >= 24.0f) {
+        float dot;
+        ray_dir[0] = dx / len;
+        ray_dir[1] = dy / len;
+        ray_dir[2] = dz / len;
+        dot = ray_dir[0] * m->dir[0] + ray_dir[1] * m->dir[1] + ray_dir[2] * m->dir[2];
+        if (dot < 0.75f)
+            memcpy(ray_dir, m->dir, 3u * sizeof(float));
+    } else {
+        memcpy(ray_dir, m->dir, 3u * sizeof(float));
+    }
+
+    if ((m->origin_is_eye || m->weapon > RD_MP_WEAPON_NPC_BASE) && ray_dir[2] > m->dir[2]) {
+        float h2 = ray_dir[0] * ray_dir[0] + ray_dir[1] * ray_dir[1];
+        float target_z = m->dir[2];
+        float target_h = (target_z * target_z < 1.0f) ? sqrtf(1.0f - target_z * target_z) : 0.0f;
+        if (h2 > 1e-8f) {
+            float hscale = target_h / sqrtf(h2);
+            ray_dir[0] *= hscale;
+            ray_dir[1] *= hscale;
+            ray_dir[2] = target_z;
+        } else {
+            memcpy(ray_dir, m->dir, 3u * sizeof(float));
+        }
+    }
+}
+
+static const rd_mp_muzzle *match_muzzle_for_impact_ex(const rd_mp_tracker *t, const float pos[3],
+    uint32_t packet_seq, int has_packet_seq, double now, int exclude_entnum)
 {
     const rd_mp_muzzle *best_same = NULL, *best_any = NULL, *best_wide = NULL;
     double best_same_err = 1e30, best_any_err = 1e30, best_wide_err = 1e30;
@@ -1710,6 +1835,8 @@ static const rd_mp_muzzle *match_muzzle_for_impact(const rd_mp_tracker *t, const
         const rd_mp_muzzle *m = &t->muzzles[i];
         double dx, dy, dz, dist2, along, perp2, perp, max_perp, err;
         if (!m->valid || fabs(now - m->time) > 0.22)
+            continue;
+        if (exclude_entnum > 0 && m->entnum == exclude_entnum)
             continue;
         dx = (double)pos[0] - m->origin[0];
         dy = (double)pos[1] - m->origin[1];
@@ -1878,40 +2005,32 @@ int rd_mp_bullet_impact_ex(rd_mp_tracker *t, rd_runtime *r, int te_type, const f
     rd_mp_muzzle *best_muzzle;
     rd_mp_weapon_kick wk;
     double horiz_kick, vert_kick;
+    int dir_valid = 0;
+    int victim_hint;
 
     if (!t || !r || !pos || fallback_kick < 0.0)
         return 0;
     memset(&best_geom, 0, sizeof best_geom);
 
-    best_muzzle = (rd_mp_muzzle *)match_muzzle_for_impact(t, pos, packet_seq, has_packet_seq, now);
+    victim_hint = find_live_hit_slot(t, pos, now);
+    best_muzzle = (rd_mp_muzzle *)match_muzzle_for_impact_ex(t, pos, packet_seq, has_packet_seq, now, victim_hint);
     if (best_muzzle) {
         float dx = pos[0] - best_muzzle->origin[0];
         float dy = pos[1] - best_muzzle->origin[1];
         float dz = pos[2] - best_muzzle->origin[2];
-        float len = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (len > 1.0f) {
-            ray_dir[0] = dx / len;
-            ray_dir[1] = dy / len;
-            ray_dir[2] = dz / len;
-            if ((best_muzzle->origin_is_eye || best_muzzle->weapon > RD_MP_WEAPON_NPC_BASE) && ray_dir[2] > best_muzzle->dir[2]) {
-                float h2 = ray_dir[0] * ray_dir[0] + ray_dir[1] * ray_dir[1];
-                float target_z = best_muzzle->dir[2];
-                float target_h = (target_z * target_z < 1.0f) ? sqrtf(1.0f - target_z * target_z) : 0.0f;
-                if (h2 > 1e-8f) {
-                    float hscale = target_h / sqrtf(h2);
-                    ray_dir[0] *= hscale;
-                    ray_dir[1] *= hscale;
-                    ray_dir[2] = target_z;
-                } else {
-                    memcpy(ray_dir, best_muzzle->dir, sizeof ray_dir);
-                }
-            }
+        float along = dx * best_muzzle->dir[0] + dy * best_muzzle->dir[1] + dz * best_muzzle->dir[2];
+        compute_muzzle_ray_dir(best_muzzle, pos, ray_dir);
+        dir_valid = 1;
+        if (along >= 24.0f) {
             for (i = 0; i < 3; ++i) {
                 ray_start[i] = best_muzzle->origin[i];
                 ray_end[i] = pos[i] + ray_dir[i] * 16.0f;
             }
         } else {
-            best_muzzle = NULL;
+            for (i = 0; i < 3; ++i) {
+                ray_start[i] = pos[i] - ray_dir[i] * 32.0f;
+                ray_end[i] = pos[i] + ray_dir[i] * 24.0f;
+            }
         }
     }
     if (!best_muzzle) {
@@ -1919,6 +2038,7 @@ int rd_mp_bullet_impact_ex(rd_mp_tracker *t, rd_runtime *r, int te_type, const f
         if (has_dir && dir)
             dlen = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
         if (dlen > 0.01f) {
+            dir_valid = 1;
             for (i = 0; i < 3; ++i) {
                 ray_dir[i] = -dir[i] / dlen;
                 ray_start[i] = pos[i] - ray_dir[i] * 128.0f;
@@ -1960,6 +2080,10 @@ int rd_mp_bullet_impact_ex(rd_mp_tracker *t, rd_runtime *r, int te_type, const f
         rh->shooter_dist = best_muzzle ? vec3_dist(pos, best_muzzle->origin) : -1.0f;
         rh->packet_seq = packet_seq;
         rh->time = now;
+        rh->shooter_entnum = best_muzzle ? best_muzzle->entnum : -1;
+        rh->dir_valid = dir_valid;
+        rh->te_type = te_type;
+        rh->fallback_kick = fallback_kick;
     }
 
     horiz_kick = wk.base_kick * (double)wk.kickscale;
@@ -2007,7 +2131,7 @@ int rd_mp_bullet_impact_ex(rd_mp_tracker *t, rd_runtime *r, int te_type, const f
         }
     }
 
-    if (best_slot == UINT32_MAX && !best_muzzle) {
+    if (best_slot == UINT32_MAX && !best_muzzle && dir_valid) {
         float best_center = 48.0f;
         for (i = 0; i < count; ++i) {
             rd_corpse_geometry geom;
@@ -2214,6 +2338,10 @@ int rd_mp_explosion_ex(rd_mp_tracker *t, rd_runtime *r, int weapon, const float 
         rh->shooter_dist = -1.0f;
         rh->packet_seq = t->packet_seq;
         rh->time = now;
+        rh->shooter_entnum = -1;
+        rh->dir_valid = 1;
+        rh->te_type = 0;
+        rh->fallback_kick = wk.base_kick;
     }
     return hits;
 }

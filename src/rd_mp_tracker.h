@@ -183,6 +183,10 @@ typedef struct {
     float shooter_dist;
     uint32_t packet_seq;
     double time;
+    int shooter_entnum;
+    int dir_valid;
+    int te_type;
+    double fallback_kick;
 } rd_mp_recent_hit;
 
 typedef struct {
