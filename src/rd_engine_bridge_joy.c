@@ -184,6 +184,7 @@ typedef struct {
     int skinnum;
     rd_entity_key key;
     float origin[3];
+    float death_origin[3];
     float prev_origin[3];
     float angles[3];
     float pre_velocity[3];
@@ -2283,6 +2284,7 @@ static int joy_retire_corpse_cb(void *ctx, const rd_entity_key *key, uint32_t or
     sc->sink_start = now;
     if (!rd_runtime_torso_origin(runtime, key, sc->origin))
         memcpy(sc->origin, origin, sizeof sc->origin);
+    memcpy(sc->death_origin, origin, sizeof sc->death_origin);
     memcpy(sc->prev_origin, sc->origin, sizeof sc->prev_origin);
     memcpy(sc->angles, angles, sizeof sc->angles);
     for (m = 0u; m < 3u; ++m) {
@@ -2362,6 +2364,7 @@ void rd_joy_emit_synthetic_corpses(void)
                     sc->birth_time = now;
                     if (!rd_runtime_torso_origin(runtime, &s->key, sc->origin))
                         memcpy(sc->origin, s->locked_origin, sizeof sc->origin);
+                    memcpy(sc->death_origin, s->death_origin, sizeof sc->death_origin);
                     for (ax = 0; ax < 3; ++ax) {
                         sc->prev_origin[ax] = sc->origin[ax];
                         sc->angles[ax] = s->locked_angles[ax];
@@ -2860,6 +2863,7 @@ static void flush_pending_gibs(double now)
                     sc->birth_time = now;
                     for (ax = 0; ax < 3; ++ax) {
                         sc->origin[ax] = best_alive->alive_origin[ax];
+                        sc->death_origin[ax] = best_alive->alive_origin[ax];
                         sc->pre_velocity[ax] = best_alive->alive_velocity[ax];
                         sc->prev_origin[ax] = sc->origin[ax] - sc->pre_velocity[ax] * 0.1f;
                         sc->angles[ax] = best_alive->alive_angles[ax];
@@ -2978,6 +2982,14 @@ void rd_joy_explosion(int te_type, const float pos[3], int raw_cnt)
     rd_mp_explosion_ex(&mp_tracker, runtime, weapon, pos, radius, base_kick, joy_explosion_los, NULL, g_host.client_time_sec());
 }
 
+static float dist2_3f(const float a[3], const float b[3])
+{
+    float dx = a[0] - b[0];
+    float dy = a[1] - b[1];
+    float dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
 int rd_joy_actor_position(uint32_t entnum, float out_pos[3])
 {
     uint32_t i;
@@ -3006,10 +3018,7 @@ int rd_joy_actor_position(uint32_t entnum, float out_pos[3])
     do { \
         float cand_pos[3]; \
         if (rd_runtime_torso_origin(runtime, (KEY_PTR), cand_pos)) { \
-            float dx = cand_pos[0] - death_ref[0]; \
-            float dy = cand_pos[1] - death_ref[1]; \
-            float dz = cand_pos[2] - death_ref[2]; \
-            float d2 = dx * dx + dy * dy + dz * dz; \
+            float d2 = dist2_3f(cand_pos, death_ref); \
             double dt = (BIRTH_T) - best_time; \
             int take = !found || (dt > 0.02) || \
                 (dt >= -0.02 && ((TIER) > best_tier || ((TIER) == best_tier && d2 < best_dist2))); \
@@ -3050,6 +3059,88 @@ int rd_joy_actor_position(uint32_t entnum, float out_pos[3])
         }
     }
 #undef TRY_CAND
+
+    /* Spectator 3rd-person fallback: when chasing a dying player/bot whose server origin
+     * anchors our pmove.origin (death_ref), track their live ragdoll torso across slots[],
+     * detached[], and synth_corpses[] without hijacking a self-gibbed local player's cam. */
+    if (!found) {
+        double now = g_host.client_time_sec();
+        int self_alive_or_gibbed = 0;
+
+        if (entnum < mp_tracker.slot_capacity) {
+            const rd_mp_slot_state *self_s = &mp_tracker.slots[entnum];
+            if (self_s->active && self_s->seen_this_frame && !self_s->has_actor) {
+                self_alive_or_gibbed = 1;
+            } else if (self_s->has_alive_state) {
+                double alive_age = now - self_s->alive_time;
+                float self_d2 = dist2_3f(self_s->alive_origin, death_ref);
+                if ((alive_age >= -0.25 && alive_age <= 1.0 && self_d2 <= 128.0f * 128.0f) ||
+                    (alive_age >= -0.25 && alive_age <= 15.0 && self_d2 <= 72.0f * 72.0f)) {
+                    self_alive_or_gibbed = 1;
+                }
+            }
+        }
+
+        if (!self_alive_or_gibbed) {
+            const float max_anchor_d2 = 72.0f * 72.0f;
+            const double max_age = 12.0;
+
+#define TRY_SPEC_CAND(KEY_PTR, BIRTH_T, ANCHOR_D2, TIER) \
+            do { \
+                float cand_pos[3]; \
+                float cand_ad2 = (ANCHOR_D2); \
+                double cand_age = now - (BIRTH_T); \
+                if (cand_ad2 <= max_anchor_d2 && cand_age >= -0.5 && cand_age <= max_age && \
+                    rd_runtime_torso_origin(runtime, (KEY_PTR), cand_pos)) { \
+                    double dt = (BIRTH_T) - best_time; \
+                    int take = !found || (dt > 0.25) || \
+                        (dt >= -0.25 && (cand_ad2 + 1.0f < best_dist2 || \
+                            (cand_ad2 <= best_dist2 + 1.0f && (TIER) > best_tier))); \
+                    if (take) { \
+                        found = 1; \
+                        best_time = (BIRTH_T); \
+                        best_tier = (TIER); \
+                        best_dist2 = cand_ad2; \
+                        best_pos[0] = cand_pos[0]; \
+                        best_pos[1] = cand_pos[1]; \
+                        best_pos[2] = cand_pos[2]; \
+                    } \
+                } \
+            } while (0)
+
+            for (i = 0; i < mp_tracker.slot_capacity; ++i) {
+                const rd_mp_slot_state *s = &mp_tracker.slots[i];
+                float d0, d1, ad2;
+                if (!s->active || !s->has_actor || s->modelindex != 255)
+                    continue;
+                d0 = dist2_3f(s->origin, death_ref);
+                d1 = dist2_3f(s->death_origin, death_ref);
+                ad2 = (d0 < d1) ? d0 : d1;
+                TRY_SPEC_CAND(&s->key, s->birth_time, ad2, s->is_player ? 2 : 1);
+            }
+            for (i = 0; i < RD_MP_DETACHED_CAP; ++i) {
+                const rd_mp_detached *d = &mp_tracker.detached[i];
+                float d0, d1, ad2;
+                if (!d->active)
+                    continue;
+                d0 = dist2_3f(d->death_origin, death_ref);
+                d1 = dist2_3f(d->last_dead_origin, death_ref);
+                ad2 = (d0 < d1) ? d0 : d1;
+                TRY_SPEC_CAND(&d->key, d->birth_time, ad2, 1);
+            }
+            for (i = 0; i < RD_SYNTH_CORPSE_CAP; ++i) {
+                const rd_synth_corpse *sc = &synth_corpses[i];
+                float d0, d1, ad2;
+                if (!sc->active || sc->retiring)
+                    continue;
+                d0 = dist2_3f(sc->origin, death_ref);
+                d1 = dist2_3f(sc->death_origin, death_ref);
+                ad2 = (d0 < d1) ? d0 : d1;
+                TRY_SPEC_CAND(&sc->key, sc->birth_time, ad2, 2);
+            }
+#undef TRY_SPEC_CAND
+        }
+    }
 
     if (!found)
         return 0;
