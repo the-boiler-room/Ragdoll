@@ -144,7 +144,39 @@ static void mock_pmove_origin(float out[3])
 static int mock_live_ent(int entnum, float o[3], float a[3]) { (void)entnum; (void)o; (void)a; return 0; }
 static const char *mock_cs(int idx) { (void)idx; return ""; }
 static int mock_team(void) { return 0; }
-static int mock_num_inlines(void) { return g_client_active ? 1 : 0; }
+static int mock_num_inlines(void) { return g_client_active ? 3 : 0; }
+
+typedef struct {
+    int active;
+    uint32_t entnum;
+    unsigned int model;
+    int server_frame;
+    double start_sec;
+    double end_sec;
+    float prev_origin[3];
+    float prev_angles[3];
+    float cur_origin[3];
+    float cur_angles[3];
+    int continuous;
+} mock_inline_ent_t;
+
+static mock_inline_ent_t g_mock_inlines[4];
+
+static int mock_enum_inline_entities(kpx_ragdoll_inline_ent_cb_t cb, void *user)
+{
+    int i;
+    if (!cb)
+        return 0;
+    for (i = 0; i < 4; ++i) {
+        const mock_inline_ent_t *e = &g_mock_inlines[i];
+        if (!e->active)
+            continue;
+        if (!cb(e->entnum, e->model, e->server_frame, e->start_sec, e->end_sec,
+            e->prev_origin, e->prev_angles, e->cur_origin, e->cur_angles, e->continuous, user))
+            return 0;
+    }
+    return 1;
+}
 static int mock_point_contents(const float pt[3], int hn)
 {
     (void)hn;
@@ -182,10 +214,31 @@ static int mock_enum_brushes(unsigned int mdl, kpx_ragdoll_brush_cb_t cb, void *
         0.0,  0.0,  1.0,    0.0,
         0.0,  0.0, -1.0,   64.0
     };
-    if (!g_client_active || mdl != 0u || !cb)
+    /* Solid platform / elevator brush (*1): 256x256x16 in model-local coords, top at z=0, bottom at z=-16. */
+    static const double plat_planes[24] = {
+        1.0,  0.0,  0.0, 128.0,
+       -1.0,  0.0,  0.0, 128.0,
+        0.0,  1.0,  0.0, 128.0,
+        0.0, -1.0,  0.0, 128.0,
+        0.0,  0.0,  1.0,   0.0,
+        0.0,  0.0, -1.0,  16.0
+    };
+    if (!g_client_active || !cb)
         return 0;
-    cb(1, floor_planes, 6u, user);
-    return 1;
+    if (mdl == 0u) {
+        cb(1, floor_planes, 6u, user);
+        return 1;
+    }
+    if (mdl == 1u) {
+        cb(1, plat_planes, 6u, user);
+        return 1;
+    }
+    if (mdl == 2u) {
+        /* CONTENTS_MIST (0x40) decorative brush: must NOT collide with ragdolls. */
+        cb(0x40, plat_planes, 6u, user);
+        return 1;
+    }
+    return 0;
 }
 static void mock_gibs(const float p[3], const float d[3], int c, int k, int r, float w)
 {
@@ -599,6 +652,160 @@ static void run_spectator_camera_tests(const kpx_ragdoll_plugin_t *api)
     free_test_mdx_set();
 }
 
+static void run_inline_brush_tests(const kpx_ragdoll_plugin_t *api)
+{
+    static const uint32_t inv0[3] = {0u, 0u, 0u};
+    static const float angles[3] = {0.0f, 0.0f, 0.0f};
+    const char *mnames[3];
+    float plat_spawn[3] = {0.0f, 0.0f, 148.0f};
+    float mist_spawn[3] = {300.0f, 0.0f, 148.0f};
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    int step, snap;
+
+    if (!load_test_mdx_set()) {
+        printf("ragdoll_plugin_test: skipping inline brush ODE checks (male_thug MDX not found)\n");
+        return;
+    }
+
+    mnames[0] = g_mdx[0].name;
+    mnames[1] = g_mdx[1].name;
+    mnames[2] = g_mdx[2].name;
+
+    memset(g_mock_inlines, 0, sizeof g_mock_inlines);
+    g_client_active = 1;
+    mock_cvar_set("cl_ragdoll", "1");
+    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->set_clientinfo_models(1, "players/male_thug/", NULL);
+    api->set_clientinfo_models(2, "players/male_thug/", NULL);
+    api->client_map("maps/team_embm_b10.bsp");
+
+    /* Place solid inline platform (*1) at z=120 and non-solid MIST brush (*2) at (300,0,120). */
+    g_mock_inlines[0].active = 1;
+    g_mock_inlines[0].entnum = 320u; /* >256 to verify dynamic capacity beyond old 256 cap */
+    g_mock_inlines[0].model = 1u;
+    g_mock_inlines[0].server_frame = 200;
+    g_mock_inlines[0].start_sec = 19.9;
+    g_mock_inlines[0].end_sec = 20.0;
+    g_mock_inlines[0].prev_origin[2] = 120.0f;
+    g_mock_inlines[0].cur_origin[2] = 120.0f;
+    g_mock_inlines[0].continuous = 1;
+
+    g_mock_inlines[1].active = 1;
+    g_mock_inlines[1].entnum = 321u;
+    g_mock_inlines[1].model = 2u;
+    g_mock_inlines[1].server_frame = 200;
+    g_mock_inlines[1].start_sec = 19.9;
+    g_mock_inlines[1].end_sec = 20.0;
+    g_mock_inlines[1].prev_origin[0] = 300.0f;
+    g_mock_inlines[1].prev_origin[2] = 120.0f;
+    g_mock_inlines[1].cur_origin[0] = 300.0f;
+    g_mock_inlines[1].cur_origin[2] = 120.0f;
+    g_mock_inlines[1].continuous = 1;
+
+    /* 1. Alive snapshot on top of static inline brush and MIST brush */
+    g_now = 20.0;
+    g_sframe = 200;
+    api->scene_clear();
+    g_render_ent_count = 0;
+    api->begin_snapshot(200u, g_now);
+    api->observe_entity(2u, 1, 32, 255, 1, 0, 0, plat_spawn, plat_spawn[2], angles, 0.0f, inv0, mnames);
+    api->observe_entity(3u, 1, 32, 255, 2, 0, 0, mist_spawn, mist_spawn[2], angles, 0.0f, inv0, mnames);
+    bind_player_parts(api, 2u, plat_spawn, angles, 0);
+    bind_player_parts(api, 3u, mist_spawn, angles, 0);
+    api->end_snapshot();
+    api->before_render(g_now, g_render_ents, g_render_ent_count);
+
+    /* 2. Both players die; simulate 2.0s. Actor 2 must rest ON z=120 brush; Actor 3 must fall through MIST to z=0. */
+    for (step = 0; step < 120; ++step) {
+        int df = 231 + (step / 6);
+        if (df > 246)
+            df = 246;
+        g_now = 20.0 + (double)(step + 1) * (1.0 / 60.0);
+        g_sframe = 201 + (step / 6);
+        g_mock_inlines[0].server_frame = g_sframe;
+        g_mock_inlines[0].start_sec = (double)(g_sframe - 1) * 0.1;
+        g_mock_inlines[0].end_sec = (double)g_sframe * 0.1;
+        g_mock_inlines[1].server_frame = g_sframe;
+        g_mock_inlines[1].start_sec = (double)(g_sframe - 1) * 0.1;
+        g_mock_inlines[1].end_sec = (double)g_sframe * 0.1;
+
+        api->scene_clear();
+        g_render_ent_count = 0;
+        api->begin_snapshot((uint32_t)g_sframe, g_now);
+        api->observe_entity(2u, 1, 32, 255, 1, 0, df, plat_spawn, plat_spawn[2], angles, 0.0f, inv0, mnames);
+        api->observe_entity(3u, 1, 32, 255, 2, 0, df, mist_spawn, mist_spawn[2], angles, 0.0f, inv0, mnames);
+        bind_player_parts(api, 2u, plat_spawn, angles, df);
+        bind_player_parts(api, 3u, mist_spawn, angles, df);
+        api->end_snapshot();
+        api->before_render(g_now, g_render_ents, g_render_ent_count);
+    }
+
+    check(api->actor_position(2u, pos) == 1 && pos[2] >= 116.0f && pos[2] <= 170.0f,
+        "ragdoll rests on static solid inline brush platform (z=120) instead of falling through");
+    check(api->actor_position(3u, pos) == 1 && pos[2] < 45.0f,
+        "ragdoll passes through non-solid CONTENTS_MIST inline brush to floor (z=0)");
+
+    /* 3. Elevator rises fast (600 u/s, matching team_embm_b10 func_train) from z=120 to z=360 over 0.4s, then settles 2.0s */
+    for (snap = 0; snap < 24; ++snap) {
+        float z_prev = (snap < 4) ? (120.0f + (float)snap * 60.0f) : 360.0f;
+        float z_cur  = (snap < 4) ? (120.0f + (float)(snap + 1) * 60.0f) : 360.0f;
+        int sf = 221 + snap;
+        double t0 = (double)(sf - 1) * 0.1;
+        double t1 = (double)sf * 0.1;
+        int sub;
+
+        g_mock_inlines[0].server_frame = sf;
+        g_mock_inlines[0].start_sec = t0;
+        g_mock_inlines[0].end_sec = t1;
+        g_mock_inlines[0].prev_origin[2] = z_prev;
+        g_mock_inlines[0].cur_origin[2] = z_cur;
+        g_mock_inlines[0].continuous = 1;
+
+        for (sub = 1; sub <= 6; ++sub) {
+            g_now = t0 + (double)sub * (0.1 / 6.0);
+            g_sframe = sf;
+            api->scene_clear();
+            g_render_ent_count = 0;
+            api->begin_snapshot((uint32_t)sf, g_now);
+            api->observe_entity(2u, 1, 32, 255, 1, 0, 246, plat_spawn, plat_spawn[2], angles, 0.0f, inv0, mnames);
+            bind_player_parts(api, 2u, plat_spawn, angles, 246);
+            api->end_snapshot();
+            api->before_render(g_now, g_render_ents, g_render_ent_count);
+        }
+        if (snap == 3) {
+            check(api->actor_position(2u, pos) == 1 && pos[2] >= 355.0f && pos[2] <= 385.0f,
+                "ragdoll rides rising 600 u/s elevator (z=120 -> z=360) without clipping through");
+        }
+    }
+
+    check(api->actor_position(2u, pos) == 1 && pos[2] >= 355.0f && pos[2] <= 405.0f,
+        "ragdoll lands back and settles on z=360 elevator after upward launch without tunneling");
+
+    /* 4. Remove inline platform (simulating destroyed func_explosive or toggled-off func_wall): ragdoll must fall to z=0 */
+    g_mock_inlines[0].active = 0;
+    for (step = 0; step < 180; ++step) {
+        g_now = 24.4 + (double)(step + 1) * (1.0 / 60.0);
+        g_sframe = 245 + (step / 6);
+        api->scene_clear();
+        g_render_ent_count = 0;
+        api->begin_snapshot((uint32_t)g_sframe, g_now);
+        api->observe_entity(2u, 1, 32, 255, 1, 0, 246, plat_spawn, plat_spawn[2], angles, 0.0f, inv0, mnames);
+        bind_player_parts(api, 2u, plat_spawn, angles, 246);
+        api->end_snapshot();
+        api->before_render(g_now, g_render_ents, g_render_ent_count);
+    }
+
+    check(api->actor_position(2u, pos) == 1 && pos[2] < 45.0f,
+        "ragdoll wakes and falls to world floor when inline brush support is removed");
+
+    printf("ragdoll_plugin_test: inline brush mover live ODE checks passed\n");
+
+    memset(g_mock_inlines, 0, sizeof g_mock_inlines);
+    api->detach_renderer();
+    g_client_active = 0;
+    free_test_mdx_set();
+}
+
 int main(int argc, char **argv)
 {
     const char *dll_path = (argc > 1 && argv[1][0]) ? argv[1] : "build-opt\\ragdoll.dll";
@@ -657,8 +864,16 @@ int main(int argc, char **argv)
     host.spawn_local_gibs = mock_gibs;
     host.add_synthetic_part = mock_add_synth;
     host.extract_entity_pose = mock_extract_pose;
+    host.client_enum_inline_entities = mock_enum_inline_entities;
 
     check(get_api(NULL) == NULL, "rejects NULL host");
+    {
+        /* Backward-compat check: older host without client_enum_inline_entities still loads cleanly. */
+        kpx_ragdoll_host_t legacy_host = host;
+        legacy_host.struct_bytes = (uint32_t)offsetof(kpx_ragdoll_host_t, client_enum_inline_entities);
+        legacy_host.client_enum_inline_entities = NULL;
+        check(get_api(&legacy_host) != NULL, "legacy host struct without client_enum_inline_entities accepted");
+    }
     api = get_api(&host);
     check(api != NULL, "valid host handshake succeeds");
     if (api) {
@@ -677,6 +892,7 @@ int main(int argc, char **argv)
         api->end_snapshot();
         check(api->has_actor(1u) == 0, "has_actor returns 0 before any entity");
         run_spectator_camera_tests(api);
+        run_inline_brush_tests(api);
         api->disconnect();
         api->shutdown();
     }

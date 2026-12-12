@@ -12,6 +12,19 @@ extern "C" {
 
 typedef int (*kpx_ragdoll_brush_cb_t)(int contents, const double *planes4, unsigned int side_count, void *user);
 
+typedef int (*kpx_ragdoll_inline_ent_cb_t)(
+    uint32_t entnum,
+    unsigned int inline_model,
+    int server_frame,
+    double start_time_sec,
+    double end_time_sec,
+    const float prev_origin[3],
+    const float prev_angles[3],
+    const float cur_origin[3],
+    const float cur_angles[3],
+    int continuous,
+    void *user);
+
 typedef struct kpx_ragdoll_host_s {
     uint32_t abi_version;
     uint32_t struct_bytes;
@@ -79,6 +92,9 @@ typedef struct kpx_ragdoll_host_s {
         int *oldframe,
         float *backlerp,
         float *scale);
+
+    /* Optional (v0.4.21+): enumerate active solid inline BSP brush entities (*1..*N) in cl.frame. */
+    int (*client_enum_inline_entities)(kpx_ragdoll_inline_ent_cb_t cb, void *user);
 } kpx_ragdoll_host_t;
 
 typedef struct kpx_ragdoll_plugin_s {

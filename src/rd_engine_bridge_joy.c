@@ -17,8 +17,12 @@ static kpx_ragdoll_host_t g_host;
 
 void rd_joy_set_host(const kpx_ragdoll_host_t *host)
 {
+    memset(&g_host, 0, sizeof g_host);
     if (host) {
-        memcpy(&g_host, host, sizeof g_host);
+        size_t copy_bytes = host->struct_bytes;
+        if (copy_bytes > sizeof g_host)
+            copy_bytes = sizeof g_host;
+        memcpy(&g_host, host, copy_bytes);
         rd_engine_world_set_enum(g_host.cm_enum_model_brushes);
     }
 }
@@ -297,20 +301,22 @@ typedef struct rd_inline_cache_s {
     unsigned int model;
     rd_convex *shapes;
     uint32_t count;
+    int failed;
     struct rd_inline_cache_s *next;
 } rd_inline_cache;
 
 typedef struct rd_inline_mover_s {
-    uint32_t slot;
+    uint32_t entnum;
     unsigned int model;
+    int tick;
+    uint32_t seen;
     rd_runtime_mover *mover;
-    float last_origin[3], last_angles[3];
-    double last_time;
-    int valid;
 } rd_inline_mover;
 
 static rd_inline_cache *inline_cache;
-static rd_inline_mover inline_movers[256];
+static rd_inline_mover *inline_movers;
+static uint32_t inline_mover_count;
+static uint32_t inline_mover_capacity;
 
 static int wanted(void)
 {
@@ -856,16 +862,192 @@ static void clear_inline_movers(void)
 {
     rd_inline_cache *it;
     uint32_t i;
-    for (i = 0; i < (uint32_t)(sizeof inline_movers / sizeof inline_movers[0]); ++i) {
+    for (i = 0; i < inline_mover_count; ++i) {
         if (runtime && inline_movers[i].mover)
             rd_runtime_remove_mover(runtime, inline_movers[i].mover);
-        memset(&inline_movers[i], 0, sizeof inline_movers[i]);
     }
+    inline_mover_count = 0;
+    free(inline_movers);
+    inline_movers = NULL;
+    inline_mover_capacity = 0;
     while (inline_cache) {
         it = inline_cache;
         inline_cache = it->next;
         free(it->shapes);
         free(it);
+    }
+}
+
+static rd_inline_cache *inline_geometry(unsigned int model)
+{
+    rd_inline_cache *at;
+    rd_brush_proxy_options options;
+    rd_engine_world_stats stats;
+
+    for (at = inline_cache; at; at = at->next) {
+        if (at->model == model)
+            return at;
+    }
+    at = (rd_inline_cache *)calloc(1, sizeof *at);
+    if (!at)
+        return NULL;
+    at->model = model;
+    options.max_planes = plane_budget;
+    options.max_error = brush_error;
+    if (!rd_engine_model_shapes(model, rd_thug_runtime_asset.metres_per_unit, clip_mode,
+            &options, &at->shapes, &at->count, &stats)) {
+        free(at->shapes);
+        at->shapes = NULL;
+        at->count = 0;
+        at->failed = 1;
+        if (debug_enabled())
+            HOST_PRINTF("cl_ragdoll: skipping inline brush model *%u (proxy build failed)\n", model);
+    }
+    at->next = inline_cache;
+    inline_cache = at;
+    return at;
+}
+
+static int inline_pose(const float origin[3], const float angles[3], rd_skin_pose *pose)
+{
+    rd_model_transform transform;
+    rd_skin_pose local = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}};
+    unsigned int i;
+
+    memset(&transform, 0, sizeof transform);
+    for (i = 0; i < 3; ++i) {
+        transform.origin[i] = (double)origin[i];
+        transform.angles[i] = (double)angles[i];
+    }
+    /* Brush drawing flips both pitch and roll before RotateForEntity, while
+     * the alias path flips only pitch. CM uses the same brush basis. */
+    transform.angles[2] = -transform.angles[2];
+    if (!rd_model_pose_world(&transform, &local, pose))
+        return 0;
+    for (i = 0; i < 3; ++i)
+        pose->position[i] *= rd_thug_runtime_asset.metres_per_unit;
+    return 1;
+}
+
+static int sync_inline_entity_cb(
+    uint32_t entnum,
+    unsigned int inline_model,
+    int server_frame,
+    double start_time_sec,
+    double end_time_sec,
+    const float prev_origin[3],
+    const float prev_angles[3],
+    const float cur_origin[3],
+    const float cur_angles[3],
+    int continuous,
+    void *user)
+{
+    rd_inline_mover *entry = NULL;
+    rd_inline_cache *geometry;
+    rd_skin_pose first, last;
+    uint32_t i;
+    int use_cont;
+    double a, b;
+
+    (void)user;
+    if (!runtime || runtime_failed || !inline_model || !cur_origin || !cur_angles)
+        return 1;
+
+    for (i = 0; i < inline_mover_count; ++i) {
+        if (inline_movers[i].entnum == entnum) {
+            entry = &inline_movers[i];
+            break;
+        }
+    }
+    if (entry && entry->seen == scene_serial)
+        return 1;
+    if (entry && entry->mover && entry->model != inline_model) {
+        rd_runtime_remove_mover(runtime, entry->mover);
+        entry->mover = NULL;
+    }
+    if (entry && entry->mover && entry->model == inline_model && entry->tick == server_frame) {
+        entry->seen = scene_serial;
+        return 1;
+    }
+
+    geometry = inline_geometry(inline_model);
+    if (!geometry || geometry->failed || geometry->count == 0u) {
+        if (entry)
+            entry->seen = 0u;
+        return 1;
+    }
+
+    if (!inline_pose(cur_origin, cur_angles, &last))
+        return 1;
+
+    if (entry && entry->mover)
+        use_cont = (continuous && prev_origin && prev_angles &&
+            server_frame > entry->tick && (server_frame - entry->tick) <= 2);
+    else
+        use_cont = (continuous && prev_origin && prev_angles);
+
+    if (use_cont) {
+        if (!inline_pose(prev_origin, prev_angles, &first)) {
+            first = last;
+            use_cont = 0;
+        }
+    } else {
+        first = last;
+    }
+
+    a = (start_time_sec >= 0.0 && start_time_sec <= DBL_MAX) ? start_time_sec : scene_time;
+    b = (end_time_sec >= a && end_time_sec <= DBL_MAX) ? end_time_sec : a;
+
+    if (!entry) {
+        if (inline_mover_count >= inline_mover_capacity) {
+            uint32_t cap = inline_mover_capacity ? (inline_mover_capacity * 2u) : 32u;
+            rd_inline_mover *grown = (rd_inline_mover *)realloc(inline_movers, (size_t)cap * sizeof *grown);
+            if (!grown)
+                return 1;
+            inline_movers = grown;
+            inline_mover_capacity = cap;
+        }
+        entry = &inline_movers[inline_mover_count++];
+        memset(entry, 0, sizeof *entry);
+        entry->entnum = entnum;
+    }
+
+    if (entry->mover) {
+        if (!rd_runtime_mover_motion(runtime, entry->mover, &first, &last, a, b, !use_cont)) {
+            rd_runtime_remove_mover(runtime, entry->mover);
+            entry->mover = rd_runtime_add_mover(runtime, geometry->shapes, geometry->count, &first, &last, a, b);
+        }
+    } else {
+        entry->mover = rd_runtime_add_mover(runtime, geometry->shapes, geometry->count, &first, &last, a, b);
+    }
+
+    if (entry->mover) {
+        entry->model = inline_model;
+        entry->tick = server_frame;
+        entry->seen = scene_serial;
+    } else {
+        entry->seen = 0u;
+    }
+    return 1;
+}
+
+static void sync_inline_models(void)
+{
+    uint32_t i;
+
+    if (!runtime || runtime_failed || !g_host.client_enum_inline_entities)
+        return;
+
+    g_host.client_enum_inline_entities(sync_inline_entity_cb, NULL);
+
+    for (i = 0; i < inline_mover_count; ) {
+        if (!inline_movers[i].mover || inline_movers[i].seen != scene_serial) {
+            if (inline_movers[i].mover)
+                rd_runtime_remove_mover(runtime, inline_movers[i].mover);
+            inline_movers[i] = inline_movers[--inline_mover_count];
+        } else {
+            ++i;
+        }
     }
 }
 
@@ -2586,6 +2768,8 @@ void rd_joy_before_render(double cl_time_sec, const void *entities, int count)
         scene_serial = 0;
     ++scene_serial;
 
+    sync_inline_models();
+
     advanced = rd_runtime_frame(runtime, scene_time, scene_serial);
     if (!advanced) {
         runtime_failed = 1;
@@ -2603,8 +2787,8 @@ void rd_joy_before_render(double cl_time_sec, const void *entities, int count)
         rd_runtime_stats(runtime, &stats, &actors, NULL);
         rd_runtime_population(runtime, &sim, &frz);
         rd_runtime_impulses(runtime, &imp);
-        HOST_PRINTF("cl_ragdoll: sp=%d actors=%u (sim=%u frz=%u) lethal_hits=%u shots=%u hits=%u misses=%u last=%.3f max_speed=%.3f\n",
-            sp_game_active, actors, sim, frz, imp.lethal, imp.queued, imp.applied, imp.missed, imp.last_impulse, stats.max_speed);
+        HOST_PRINTF("cl_ragdoll: sp=%d actors=%u (sim=%u frz=%u) movers=%u lethal_hits=%u shots=%u hits=%u misses=%u last=%.3f max_speed=%.3f\n",
+            sp_game_active, actors, sim, frz, rd_runtime_movers(runtime), imp.lethal, imp.queued, imp.applied, imp.missed, imp.last_impulse, stats.max_speed);
         next_debug_report = scene_time + 5.0;
     }
 

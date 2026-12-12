@@ -7,7 +7,7 @@ void rd_joy_set_host(const kpx_ragdoll_host_t *host);
 static const kpx_ragdoll_plugin_t g_ragdoll_plugin_api = {
     KPX_RAGDOLL_PLUGIN_ABI,
     (uint32_t)sizeof(kpx_ragdoll_plugin_t),
-    "0.4.20",
+    "0.4.21",
     rd_joy_init,
     rd_joy_shutdown,
     rd_joy_disconnect,
@@ -49,7 +49,7 @@ static const kpx_ragdoll_plugin_t g_ragdoll_plugin_api = {
 __declspec(dllexport) const kpx_ragdoll_plugin_t *KPX_GetRagdollPluginAPI(const kpx_ragdoll_host_t *host)
 {
     if (!host || host->abi_version != KPX_RAGDOLL_PLUGIN_ABI ||
-        host->struct_bytes < (uint32_t)sizeof(kpx_ragdoll_host_t))
+        host->struct_bytes < (uint32_t)offsetof(kpx_ragdoll_host_t, client_enum_inline_entities))
         return NULL;
     if (!host->com_printf || !host->cvar_get || !host->cvar_set ||
         !host->cvar_float || !host->cvar_string || !host->cvar_modified ||
