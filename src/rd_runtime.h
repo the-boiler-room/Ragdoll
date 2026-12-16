@@ -104,6 +104,12 @@ const rd_runtime_asset *rd_runtime_find_asset(const rd_runtime *,uint32_t rig);
  * reject; shared parts defer selection until another part identifies the bank.
  * A captured/render-pending entity retains its chosen asset for that key. */
 int rd_runtime_register_variant(rd_runtime *,uint32_t rig,const rd_runtime_asset *);
+/* Adapt a registered MP player variant to custom/HD MDX files loaded from the
+ * game VFS (e.g. de-wobbled/repositioned player packs). Returns 1 if stock
+ * already matches (no-op), 2 if adapted cleanly, or 0 if incompatible.
+ * raw[0]=head, raw[1]=legs, raw[2]=body in slot order. */
+int rd_runtime_adapt_variant_mdx(rd_runtime *,uint32_t rig,const rd_runtime_asset *base_variant,
+    const float (*stock_rest_vertices)[3],const void *const raw[3],const uint32_t bytes[3]);
 /* Exact original model directory and frame range identify an animation,
  * independently of its base rig or numeric death-selection shortcut. */
 int rd_runtime_set_clip_fade(rd_runtime *,const char *model,unsigned int first,

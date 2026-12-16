@@ -1165,13 +1165,75 @@ static int ensure_runtime(void)
         return 0;
     }
     {
-        uint32_t n = 0;
+        uint32_t n = 0, i;
         const rd_model_variant *bmp = rd_mp_player_variant_bank(&n);
         if (!register_bank(runtime, bmp, n)) {
             destroy_runtime();
             runtime_failed = 1;
             return 0;
         }
+        if (g_host.fs_load_file && g_host.fs_free_file) {
+            for (i = 0; i < n; ++i) {
+                const rd_runtime_asset *va = bmp[i].asset;
+                const float (*rest_verts)[3] = rd_mp_player_rest_vertices(va);
+                void *raw[3] = {NULL, NULL, NULL};
+                uint32_t bytes[3] = {0u, 0u, 0u};
+                int ok = 1;
+                unsigned int pi;
+                if (!va || !rest_verts)
+                    continue;
+                for (pi = 0; pi < 3u; ++pi) {
+                    uint32_t slot = va->parts[pi].slot;
+                    int flen;
+                    if (slot >= 3u || !va->parts[pi].name) {
+                        ok = 0;
+                        break;
+                    }
+                    flen = g_host.fs_load_file(va->parts[pi].name, &raw[slot]);
+                    if (flen <= 0 || !raw[slot]) {
+                        ok = 0;
+                        break;
+                    }
+                    bytes[slot] = (uint32_t)flen;
+                }
+                if (ok) {
+                    const void *craw[3] = {raw[0], raw[1], raw[2]};
+                    int adapted = rd_runtime_adapt_variant_mdx(runtime, bmp[i].rig, va, rest_verts, craw, bytes);
+                    if (debug_enabled() && adapted > 1)
+                        HOST_PRINTF("cl_ragdoll: adapted custom/HD player model %s\n", va->parts[0].name);
+                }
+                for (pi = 0; pi < 3u; ++pi) {
+                    if (raw[pi])
+                        g_host.fs_free_file(raw[pi]);
+                }
+            }
+        }
+    }
+    {
+        const rd_runtime_asset *vip_asset = rd_vip_stock_runtime_asset();
+        uint32_t vip_rig = RD_RIG_VIP_STOCK;
+        if (g_host.fs_load_file && g_host.fs_free_file) {
+            void *raw = NULL;
+            int flen = g_host.fs_load_file("players/male_vip/body.mdx", &raw);
+            if (flen >= 92 && raw) {
+                int32_t h[23];
+                memcpy(h, raw, sizeof h);
+                if (h[0] == 0x58504449 && h[1] == 4 && h[6] > 0 && h[4] == 40 + 7 * h[6]) {
+                    vip_rig = RD_RIG_VIP_GMAN;
+                    vip_asset = rd_vip_gman_runtime_asset();
+                }
+            }
+            if (raw)
+                g_host.fs_free_file(raw);
+        }
+        if (!rd_runtime_register_asset(runtime, vip_rig, vip_asset)) {
+            destroy_runtime();
+            runtime_failed = 1;
+            return 0;
+        }
+        if (debug_enabled())
+            HOST_PRINTF("cl_ragdoll: registered Crash VIP rig (%s)\n",
+                vip_rig == RD_RIG_VIP_GMAN ? "Hypov8/G-Man HD" : "stock");
     }
 
     if (!rd_engine_world_build_proxy(runtime, rd_thug_runtime_asset.metres_per_unit, clip_mode, &proxy,
@@ -2848,13 +2910,13 @@ static int joy_explosion_los(void *ctx, const float start[3], const float end[3]
 
 static const rd_runtime_asset *joy_find_asset_any_rig(const char *const names[3], uint32_t *out_rig)
 {
-    static const uint32_t rigs[3] = {RD_RIG_THUG, RD_RIG_RUNT, RD_RIG_FEMALE};
+    static const uint32_t rigs[5] = {RD_RIG_THUG, RD_RIG_RUNT, RD_RIG_FEMALE, RD_RIG_VIP_STOCK, RD_RIG_VIP_GMAN};
     uint32_t i;
     if (out_rig)
         *out_rig = 0u;
     if (!runtime || !names || !names[0] || !names[1] || !names[2])
         return NULL;
-    for (i = 0u; i < 3u; ++i) {
+    for (i = 0u; i < 5u; ++i) {
         const rd_runtime_asset *a = rd_runtime_find_model_tuple(runtime, NULL, rigs[i], names);
         if (a) {
             if (out_rig)

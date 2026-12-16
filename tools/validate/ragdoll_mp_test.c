@@ -110,6 +110,7 @@ static int sample_mdx_points(const test_mdx_t *m, int frame, float points[][4])
     const float *scale;
     const float *trans;
     const unsigned char *verts;
+    const signed char *fracs = NULL;
     uint32_t i, j;
     if (!m || !m->raw || frame < 0 || (uint32_t)frame >= m->frame_count)
         return 0;
@@ -117,9 +118,18 @@ static int sample_mdx_points(const test_mdx_t *m, int frame, float points[][4])
     scale = (const float *)frame_ptr;
     trans = (const float *)(frame_ptr + 12);
     verts = frame_ptr + 40;
+    if (m->frame_size == 40u + 7u * m->vertex_count)
+        fracs = (const signed char *)(frame_ptr + 40u + 4u * m->vertex_count);
     for (i = 0; i < m->vertex_count; ++i) {
-        for (j = 0; j < 3; ++j)
-            points[i][j] = (float)((double)verts[i * 4 + j] * scale[j] + trans[j]);
+        for (j = 0; j < 3; ++j) {
+            double p = (double)verts[i * 4u + j];
+            if (fracs) {
+                p += (double)fracs[i * 3u + j] / 256.0;
+                if (p < 0.0) p = 0.0;
+                else if (p > 255.0) p = 255.0;
+            }
+            points[i][j] = (float)(p * (double)scale[j] + (double)trans[j]);
+        }
         points[i][3] = 1.0f;
     }
     return 1;
@@ -3497,6 +3507,1075 @@ static void test_mp_charging_shootback_pointblank_and_unmatched_blood(void)
     free(mdx[2].raw);
 }
 
+static int load_mdx_from_pak(const char *pak_path, const char *rel_name, test_mdx_t *out)
+{
+    FILE *f;
+    unsigned char phdr[12];
+    uint32_t dir_off = 0u, dir_len = 0u, count, i;
+    int found = 0;
+    uint32_t entry_off = 0u, entry_len = 0u;
+    int32_t hdr[23];
+
+    memset(out, 0, sizeof *out);
+    if (!pak_path || !pak_path[0] || !rel_name)
+        return 0;
+    f = fopen(pak_path, "rb");
+    if (!f)
+        return 0;
+    if (fread(phdr, 1, 12, f) != 12 || memcmp(phdr, "PACK", 4) != 0) {
+        fclose(f);
+        return 0;
+    }
+    memcpy(&dir_off, phdr + 4, 4);
+    memcpy(&dir_len, phdr + 8, 4);
+    count = dir_len / 64u;
+    if (fseek(f, (long)dir_off, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    for (i = 0u; i < count; ++i) {
+        unsigned char ent[64];
+        char ename[57];
+        if (fread(ent, 1, 64, f) != 64)
+            break;
+        memcpy(ename, ent, 56);
+        ename[56] = '\0';
+        if (_stricmp(ename, rel_name) == 0) {
+            memcpy(&entry_off, ent + 56, 4);
+            memcpy(&entry_len, ent + 60, 4);
+            found = 1;
+            break;
+        }
+    }
+    if (!found || entry_len <= sizeof hdr || fseek(f, (long)entry_off, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    out->raw = (unsigned char *)malloc(entry_len);
+    if (!out->raw || fread(out->raw, 1, entry_len, f) != entry_len) {
+        free(out->raw);
+        out->raw = NULL;
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    memcpy(hdr, out->raw, sizeof hdr);
+    if (hdr[0] != 0x58504449 || hdr[1] != 4 || (uint32_t)hdr[22] > entry_len) {
+        free(out->raw);
+        out->raw = NULL;
+        return 0;
+    }
+    snprintf(out->name, sizeof out->name, "%s", rel_name);
+    out->bytes = (uint32_t)hdr[22];
+    out->frame_size = (uint32_t)hdr[4];
+    out->vertex_count = (uint32_t)hdr[6];
+    out->frame_count = (uint32_t)hdr[9];
+    out->frames_offset = (uint32_t)hdr[15];
+    return 1;
+}
+
+static int build_synthetic_hd_mdx(const test_mdx_t *src, const float live_shift[3],
+    const float death_shift[3], const int perm[7], test_mdx_t *out)
+{
+    int32_t hdr[23];
+    uint32_t old_fsize, new_fsize, vcount, fcount, fofs, old_fend, tail_len, delta, new_bytes;
+    unsigned char *buf;
+    uint32_t f, i, k;
+
+    memset(out, 0, sizeof *out);
+    if (!src || !src->raw || src->bytes < sizeof hdr)
+        return 0;
+    memcpy(hdr, src->raw, sizeof hdr);
+    vcount = (uint32_t)hdr[6];
+    fcount = (uint32_t)hdr[9];
+    old_fsize = (uint32_t)hdr[4];
+    fofs = (uint32_t)hdr[15];
+    if (old_fsize != 40u + 4u * vcount)
+        return 0;
+    new_fsize = 40u + 7u * vcount;
+    old_fend = fofs + fcount * old_fsize;
+    if (old_fend > src->bytes)
+        return 0;
+    tail_len = src->bytes - old_fend;
+    delta = fcount * 3u * vcount;
+    new_bytes = src->bytes + delta;
+
+    buf = (unsigned char *)calloc(1, new_bytes);
+    if (!buf)
+        return 0;
+    memcpy(buf, src->raw, fofs);
+    for (f = 0u; f < fcount; ++f) {
+        const unsigned char *sptr = src->raw + fofs + (size_t)f * old_fsize;
+        unsigned char *dptr = buf + fofs + (size_t)f * new_fsize;
+        const float *sh = (f >= 231u && f <= 306u) ? death_shift : live_shift;
+        float tr[3];
+        signed char *fracs;
+        memcpy(dptr, sptr, old_fsize);
+        memcpy(tr, dptr + 12, 12);
+        tr[0] += sh[0];
+        tr[1] += sh[1];
+        tr[2] += sh[2];
+        memcpy(dptr + 12, tr, 12);
+        fracs = (signed char *)(dptr + 40u + 4u * vcount);
+        for (i = 0u; i < vcount; ++i) {
+            signed char fv = (i & 1u) ? (signed char)32 : (signed char)-32;
+            for (k = 0u; k < 3u; ++k) {
+                unsigned char u8 = dptr[40u + i * 4u + k];
+                fracs[i * 3u + k] = (u8 > 0u && u8 < 255u) ? fv : (signed char)0;
+            }
+        }
+    }
+    memcpy(buf + fofs + (size_t)fcount * new_fsize, src->raw + old_fend, tail_len);
+
+    hdr[4] = (int32_t)new_fsize;
+    for (k = 13u; k <= 22u; ++k) {
+        if ((uint32_t)hdr[k] >= old_fend)
+            hdr[k] += (int32_t)delta;
+    }
+    hdr[22] = (int32_t)new_bytes;
+    memcpy(buf, hdr, sizeof hdr);
+
+    if (perm) {
+        uint32_t p = (uint32_t)hdr[16];
+        uint32_t end = p + (uint32_t)hdr[8] * 4u;
+        while (p + 4u <= end) {
+            int32_t cnt = 0, obj = 0;
+            uint32_t n;
+            memcpy(&cnt, buf + p, 4);
+            p += 4u;
+            if (cnt == 0)
+                break;
+            if (p + 4u > end)
+                break;
+            memcpy(&obj, buf + p, 4);
+            if (obj >= 1 && obj <= 6) {
+                int32_t mapped = perm[obj];
+                memcpy(buf + p, &mapped, 4);
+            }
+            p += 4u;
+            n = (uint32_t)(cnt < 0 ? -cnt : cnt);
+            p += n * 12u;
+        }
+    }
+
+    snprintf(out->name, sizeof out->name, "%s", src->name);
+    out->raw = buf;
+    out->bytes = new_bytes;
+    out->frame_size = new_fsize;
+    out->vertex_count = vcount;
+    out->frame_count = fcount;
+    out->frames_offset = fofs;
+    return 1;
+}
+
+static int verify_skinned_part_valid(const float (*points)[4], const float (*normals)[3], uint32_t count)
+{
+    uint32_t i, k;
+    for (i = 0u; i < count; ++i) {
+        double nlen2 = 0.0;
+        for (k = 0u; k < 3u; ++k) {
+            if (!isfinite(points[i][k]) || fabsf(points[i][k]) > 10000.0f)
+                return 0;
+            if (!isfinite(normals[i][k]))
+                return 0;
+            nlen2 += (double)normals[i][k] * (double)normals[i][k];
+        }
+        if (nlen2 < 0.75 || nlen2 > 1.25)
+            return 0;
+    }
+    return 1;
+}
+
+static void test_hd_repositioned_adapter_and_dismember(void)
+{
+    static const char *const thug_names[3] = {
+        "players/male_thug/head.mdx",
+        "players/male_thug/legs.mdx",
+        "players/male_thug/body.mdx"
+    };
+    static const int body_perm[7] = {0, 6, 5, 4, 1, 2, 3}; /* L=0x70, R=0x0e */
+    static const int legs_perm[7] = {0, 5, 3, 2, 6, 4, 1}; /* L=0x2c, R=0x52 */
+    static const float live_shift[3] = {14.25f, -3.5f, 1.75f};
+    static const float death_shift[3] = {18.5f, 2.0f, -0.5f};
+    test_mdx_t stock_mdx[3], syn_mdx[3];
+    uint32_t bank_n = 0u;
+    const rd_model_variant *bank = rd_mp_player_variant_bank(&bank_n);
+    const char *pak_path = getenv("KPX_TEST_FREDZ_PAK");
+
+    CHECK(bank != NULL && bank_n == 3u, "MP player variant bank available");
+    CHECK(load_mdx(thug_names[0], &stock_mdx[0]) &&
+          load_mdx(thug_names[1], &stock_mdx[1]) &&
+          load_mdx(thug_names[2], &stock_mdx[2]),
+          "loaded stock male_thug MDX for adapter tests");
+
+    /* 1. Stock fast-path (returns 1, zero mutation) and malformed rejection (returns 0) */
+    {
+        rd_runtime *r = create_test_runtime(10.0);
+        const rd_runtime_asset *va = bank[0].asset;
+        const float (*rv)[3] = rd_mp_player_rest_vertices(va);
+        const void *craw[3] = {stock_mdx[0].raw, stock_mdx[1].raw, stock_mdx[2].raw};
+        uint32_t cbytes[3] = {stock_mdx[0].bytes, stock_mdx[1].bytes, stock_mdx[2].bytes};
+        unsigned char bad_hdr[128];
+        const void *braw[3] = {bad_hdr, stock_mdx[1].raw, stock_mdx[2].raw};
+        uint32_t bbytes[3] = {sizeof bad_hdr, stock_mdx[1].bytes, stock_mdx[2].bytes};
+
+        memset(bad_hdr, 0, sizeof bad_hdr);
+        CHECK(r != NULL && rv != NULL, "rest vertices exported for stock male_thug");
+        CHECK(rd_runtime_adapt_variant_mdx(r, RD_RIG_THUG, va, rv, craw, cbytes) == 1,
+            "stock male_thug MDX takes fast-path (returns 1)");
+        CHECK(rd_runtime_find_model_tuple(r, NULL, RD_RIG_THUG, thug_names) == va,
+            "stock fast-path keeps original static asset pointer");
+        CHECK(rd_runtime_adapt_variant_mdx(r, RD_RIG_THUG, va, rv, braw, bbytes) == 0,
+            "malformed MDX rejected cleanly (returns 0)");
+        CHECK(rd_runtime_find_model_tuple(r, NULL, RD_RIG_THUG, thug_names) == va,
+            "failed adapt leaves stock asset intact");
+        rd_runtime_destroy(r);
+    }
+
+    /* 2. Synthetic HD (7-byte) + repositioned + subobject-permuted male_thug (always-on) */
+    CHECK(build_synthetic_hd_mdx(&stock_mdx[0], live_shift, death_shift, NULL, &syn_mdx[0]) &&
+          build_synthetic_hd_mdx(&stock_mdx[1], live_shift, death_shift, legs_perm, &syn_mdx[1]) &&
+          build_synthetic_hd_mdx(&stock_mdx[2], live_shift, death_shift, body_perm, &syn_mdx[2]),
+          "built synthetic HD repositioned permuted male_thug MDX");
+    {
+        rd_runtime *r = create_test_runtime(10.0);
+        const rd_runtime_asset *base_va = bank[0].asset;
+        const float (*rv)[3] = rd_mp_player_rest_vertices(base_va);
+        const void *craw[3] = {syn_mdx[0].raw, syn_mdx[1].raw, syn_mdx[2].raw};
+        uint32_t cbytes[3] = {syn_mdx[0].bytes, syn_mdx[1].bytes, syn_mdx[2].bytes};
+        const rd_runtime_asset *adapted;
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, step, p;
+        uint32_t inv0[3] = {0u, 0u, 0u};
+        float origin[3] = {100.0f, 50.0f, 24.0f};
+        float angles[3] = {0.0f, 0.0f, 0.0f};
+        float torso[3] = {0.0f, 0.0f, 0.0f};
+        const rd_skin_pose *stock_p231 = rd_runtime_asset_pose(base_va, 231);
+        const rd_skin_pose *adapt_p231;
+        rd_corpse_geometry geom;
+        uint32_t blast_inv[3] = {0u, 0u, 0u};
+        int removed_groups = 0;
+        float gib_pts[5][3];
+        rd_runtime_fault_stats fs;
+
+        CHECK(rd_runtime_adapt_variant_mdx(r, RD_RIG_THUG, base_va, rv, craw, cbytes) == 2,
+            "synthetic HD/shifted/permuted MDX adapts cleanly (returns 2)");
+        adapted = rd_runtime_find_model_tuple(r, NULL, RD_RIG_THUG, thug_names);
+        CHECK(adapted != NULL && adapted != base_va, "adapted asset replaces registered tuple");
+        if (adapted) {
+            CHECK(adapted->regions[0].hidden_objects == 0x01u, "adapted head region mask = 0x01");
+            CHECK(adapted->regions[1].hidden_objects == 0x70u, "adapted left arm region mask = 0x70");
+            CHECK(adapted->regions[2].hidden_objects == 0x0eu, "adapted right arm region mask = 0x0e");
+            CHECK(adapted->regions[3].hidden_objects == 0x2cu, "adapted left leg region mask = 0x2c");
+            CHECK(adapted->regions[4].hidden_objects == 0x52u, "adapted right leg region mask = 0x52");
+            adapt_p231 = rd_runtime_asset_pose(adapted, 231);
+            CHECK(stock_p231 && adapt_p231 &&
+                  fabs((adapt_p231[0].position[0] - stock_p231[0].position[0]) - death_shift[0]) < 1.0 &&
+                  fabs((adapt_p231[0].position[1] - stock_p231[0].position[1]) - death_shift[1]) < 1.0 &&
+                  fabs((adapt_p231[0].position[2] - stock_p231[0].position[2]) - death_shift[2]) < 1.0,
+                  "adapted frame-231 pose reflects repositioned death shift within 1.0u");
+        }
+
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_begin_snapshot(&t, 10u, 10.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, origin, origin[2], angles, 0.0f,
+            inv0, thug_names, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 10.0);
+
+        rd_mp_begin_snapshot(&t, 11u, 10.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, origin, origin[2], angles, 0.0f,
+            inv0, thug_names, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, thug_names, syn_mdx, 231),
+            "synthetic HD repositioned player spawns and activates ODE");
+        rd_mp_end_snapshot(&t, r, 10.1);
+
+        CHECK(rd_runtime_torso_origin(r, &b.key, torso) == 1 &&
+              fabsf(torso[0] - (origin[0] + (float)adapt_p231[0].position[0])) < 2.0f,
+              "spawned torso aligns with repositioned HD pose");
+
+        /* Test permuted leg blast dismemberment on synthetic HD model */
+        CHECK(rd_runtime_birth_geometry(r, &b.key, &geom) == 1 && geom.count == 15u,
+            "birth corpse geometry populated for adapted HD model");
+        {
+            float left_leg_pt[3] = {0.0f, 0.0f, 0.0f};
+            uint32_t ci;
+            for (ci = 0u; ci < geom.count; ++ci) {
+                if (geom.capsules[ci].body == 10u) { /* left calf */
+                    left_leg_pt[0] = 0.5f * (geom.capsules[ci].first[0] + geom.capsules[ci].last[0]);
+                    left_leg_pt[1] = 0.5f * (geom.capsules[ci].first[1] + geom.capsules[ci].last[1]);
+                    left_leg_pt[2] = 0.5f * (geom.capsules[ci].first[2] + geom.capsules[ci].last[2]) - 4.0f;
+                    break;
+                }
+            }
+            float gib_dirs[5][3];
+            CHECK(rd_mp_compute_blast_dismember(&geom, left_leg_pt, 24.0f, 24.0f, NULL, NULL,
+                inv0, blast_inv, &removed_groups, gib_pts, gib_dirs) >= 1,
+                "blast near left leg dismembers adapted HD model");
+            CHECK((blast_inv[1] & 0x2cu) == 0x2cu,
+                "blast dismember outputs permuted left-leg mask 0x2c (not stock 0x0e)");
+            CHECK(rd_runtime_visibility(r, &b.key, blast_inv) == 1,
+                "runtime accepts permuted dismember mask cleanly");
+        }
+
+        /* Simulate 0.5s and verify all 3 HD parts skin cleanly with unit normals */
+        for (step = 1; step <= 30; ++step) {
+            double now = 10.1 + step * (1.0 / 60.0);
+            rd_runtime_frame(r, now, (uint32_t)(step + 2));
+        }
+        {
+            static float pts[RD_RUNTIME_MAX_VERTICES][4];
+            static float nrm[RD_RUNTIME_MAX_VERTICES][3];
+            rd_runtime_sample smp;
+            rd_scene_binding pb = b;
+            memset(&smp, 0, sizeof smp);
+            smp.frame = 236;
+            smp.old_frame = 236;
+            smp.fraction = 1.0;
+            smp.transform.origin[0] = origin[0];
+            smp.transform.origin[1] = origin[1];
+            smp.transform.origin[2] = origin[2];
+            memcpy(smp.invisible_objects, blast_inv, sizeof smp.invisible_objects);
+            for (p = 0; p < 3; ++p) {
+                pb.part = (uint32_t)p;
+                CHECK(sample_mdx_points(&syn_mdx[p], 236, pts) == 1, "sample synthetic HD frame");
+                CHECK(rd_runtime_mesh_for_models(r, &pb, &ev, &smp, thug_names, syn_mdx[p].name,
+                    syn_mdx[p].raw, syn_mdx[p].bytes, syn_mdx[p].vertex_count, pts, nrm) == 1,
+                    "synthetic HD part skins cleanly during simulation");
+                CHECK(verify_skinned_part_valid(pts, nrm, syn_mdx[p].vertex_count) == 1,
+                    "synthetic HD skinned vertices finite & normals unit length");
+            }
+        }
+        rd_runtime_read_faults(r, &fs);
+        CHECK(fs.count == 0u, "zero faults across synthetic HD simulation");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    free(syn_mdx[0].raw);
+    free(syn_mdx[1].raw);
+    free(syn_mdx[2].raw);
+    free(stock_mdx[0].raw);
+    free(stock_mdx[1].raw);
+    free(stock_mdx[2].raw);
+
+    /* 3. Real FREDZ pak9.pak verification across all 3 models, 5 clips, 4 alt heads, and dismemberment */
+    if (pak_path && pak_path[0]) {
+        static const struct {
+            const char *dir;
+            uint32_t rig;
+            uint32_t bank_idx;
+            uint32_t arm_l;
+            uint32_t arm_r;
+            uint32_t leg_l;
+            uint32_t leg_r;
+            const char *alt_heads[2];
+        } fredz_specs[3] = {
+            {"male_thug",    RD_RIG_THUG,   0u, 0x70u, 0x0eu, 0x2cu, 0x52u, {"head1.mdx", "head3.mdx"}},
+            {"male_runt",    RD_RIG_RUNT,   1u, 0x54u, 0x2au, 0x54u, 0x2au, {NULL, NULL}},
+            {"female_chick", RD_RIG_FEMALE, 2u, 0x70u, 0x0eu, 0x34u, 0x4au, {"head1.mdx", "head2.mdx"}}
+        };
+        static const int clip_frames[5] = {231, 250, 266, 294, 374};
+        int mi, ci, hi;
+
+        for (mi = 0; mi < 3; ++mi) {
+            char pnames[3][128];
+            const char *mnames[3];
+            test_mdx_t fmdx[3];
+            const rd_runtime_asset *base_va = bank[fredz_specs[mi].bank_idx].asset;
+            const float (*rv)[3] = rd_mp_player_rest_vertices(base_va);
+
+            snprintf(pnames[0], sizeof pnames[0], "players/%s/head.mdx", fredz_specs[mi].dir);
+            snprintf(pnames[1], sizeof pnames[1], "players/%s/legs.mdx", fredz_specs[mi].dir);
+            snprintf(pnames[2], sizeof pnames[2], "players/%s/body.mdx", fredz_specs[mi].dir);
+            mnames[0] = pnames[0];
+            mnames[1] = pnames[1];
+            mnames[2] = pnames[2];
+
+            CHECK(load_mdx_from_pak(pak_path, pnames[0], &fmdx[0]) &&
+                  load_mdx_from_pak(pak_path, pnames[1], &fmdx[1]) &&
+                  load_mdx_from_pak(pak_path, pnames[2], &fmdx[2]),
+                  "loaded real FREDZ pak9.pak player MDX parts");
+
+            /* Test all 5 death clips + handover continuity + 1.0s sim + dismemberment */
+            for (ci = 0; ci < 5; ++ci) {
+                rd_runtime *r = create_test_runtime(10.0);
+                const void *craw[3] = {fmdx[0].raw, fmdx[1].raw, fmdx[2].raw};
+                uint32_t cbytes[3] = {fmdx[0].bytes, fmdx[1].bytes, fmdx[2].bytes};
+                const rd_runtime_asset *adapted;
+                rd_mp_tracker t;
+                rd_scene_binding b;
+                rd_death_event ev;
+                int has_rd = 0, step, p;
+                uint32_t inv0[3] = {0u, 0u, 0u};
+                float origin[3] = {0.0f, 0.0f, 24.0f};
+                float angles[3] = {0.0f, 35.0f, 0.0f};
+                rd_runtime_fault_stats fs;
+
+                CHECK(rd_runtime_adapt_variant_mdx(r, fredz_specs[mi].rig, base_va, rv, craw, cbytes) == 2,
+                    "real FREDZ model adapts cleanly (returns 2)");
+                adapted = rd_runtime_find_model_tuple(r, NULL, fredz_specs[mi].rig, mnames);
+                CHECK(adapted != NULL && adapted != base_va, "real FREDZ asset registered");
+                if (ci == 0 && adapted) {
+                    CHECK(adapted->regions[0].hidden_objects == 0x01u, "FREDZ head mask = 0x01");
+                    CHECK(adapted->regions[1].hidden_objects == fredz_specs[mi].arm_l, "FREDZ left arm mask exact");
+                    CHECK(adapted->regions[2].hidden_objects == fredz_specs[mi].arm_r, "FREDZ right arm mask exact");
+                    CHECK(adapted->regions[3].hidden_objects == fredz_specs[mi].leg_l, "FREDZ left leg mask exact");
+                    CHECK(adapted->regions[4].hidden_objects == fredz_specs[mi].leg_r, "FREDZ right leg mask exact");
+                }
+
+                rd_mp_tracker_init(&t, 1u);
+                rd_mp_begin_snapshot(&t, 10u, 10.0);
+                rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, 0, origin, origin[2], angles, 0.0f,
+                    inv0, mnames, &b, &ev, &has_rd);
+                rd_mp_end_snapshot(&t, r, 10.0);
+
+                rd_mp_begin_snapshot(&t, 11u, 10.1);
+                rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, clip_frames[ci], origin, origin[2], angles, 0.0f,
+                    inv0, mnames, &b, &ev, &has_rd);
+                CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, fmdx, clip_frames[ci]),
+                    "real FREDZ death clip activates ODE");
+                rd_mp_end_snapshot(&t, r, 10.1);
+
+                /* Immediate handover check: skinned vertices at birth must match raw HD frame closely (< 1.5u mean) */
+                {
+                    static float raw_pts[RD_RUNTIME_MAX_VERTICES][4];
+                    static float skin_pts[RD_RUNTIME_MAX_VERTICES][4];
+                    static float skin_nrm[RD_RUNTIME_MAX_VERTICES][3];
+                    rd_runtime_sample smp;
+                    rd_scene_binding pb = b;
+                    double err_sum = 0.0;
+                    uint32_t err_n = 0u, vi;
+                    memset(&smp, 0, sizeof smp);
+                    smp.frame = clip_frames[ci];
+                    smp.old_frame = clip_frames[ci];
+                    smp.fraction = 1.0;
+                    smp.transform.origin[0] = origin[0];
+                    smp.transform.origin[1] = origin[1];
+                    smp.transform.origin[2] = origin[2];
+                    smp.transform.angles[1] = angles[1];
+                    for (p = 0; p < 3; ++p) {
+                        pb.part = (uint32_t)p;
+                        CHECK(sample_mdx_points(&fmdx[p], clip_frames[ci], raw_pts) == 1, "sample FREDZ raw frame");
+                        memcpy(skin_pts, raw_pts, fmdx[p].vertex_count * sizeof(raw_pts[0]));
+                        CHECK(rd_runtime_mesh_for_models(r, &pb, &ev, &smp, mnames, fmdx[p].name,
+                            fmdx[p].raw, fmdx[p].bytes, fmdx[p].vertex_count, skin_pts, skin_nrm) == 1,
+                            "FREDZ birth frame mesh override succeeds");
+                        CHECK(verify_skinned_part_valid(skin_pts, skin_nrm, fmdx[p].vertex_count) == 1,
+                            "FREDZ birth frame verts/normals valid");
+                        for (vi = 0u; vi < fmdx[p].vertex_count; ++vi) {
+                            double dx = skin_pts[vi][0] - raw_pts[vi][0];
+                            double dy = skin_pts[vi][1] - raw_pts[vi][1];
+                            double dz = skin_pts[vi][2] - raw_pts[vi][2];
+                            err_sum += sqrt(dx * dx + dy * dy + dz * dz);
+                            ++err_n;
+                        }
+                    }
+                    CHECK(err_n > 0u && (err_sum / (double)err_n) < 1.5,
+                        "FREDZ birth handover pop < 1.5u mean across all 3 parts");
+                }
+
+                /* Simulate 1.0s and verify skinned mesh & normals */
+                for (step = 1; step <= 60; ++step) {
+                    double now = 10.1 + step * (1.0 / 60.0);
+                    uint32_t tick = 11u + (uint32_t)(step / 6);
+                    int f = clip_frames[ci] + (step / 6);
+                    rd_mp_begin_snapshot(&t, tick, now);
+                    rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, f, origin, origin[2], angles, 0.0f,
+                        inv0, mnames, &b, &ev, &has_rd);
+                    rd_runtime_frame(r, now, (uint32_t)(step + 2));
+                    rd_mp_end_snapshot(&t, r, now);
+                }
+                {
+                    static float pts[RD_RUNTIME_MAX_VERTICES][4];
+                    static float nrm[RD_RUNTIME_MAX_VERTICES][3];
+                    rd_runtime_sample smp;
+                    rd_scene_binding pb = b;
+                    memset(&smp, 0, sizeof smp);
+                    smp.frame = clip_frames[ci] + 10;
+                    smp.old_frame = clip_frames[ci] + 10;
+                    smp.fraction = 1.0;
+                    smp.transform.origin[0] = origin[0];
+                    smp.transform.origin[1] = origin[1];
+                    smp.transform.origin[2] = origin[2];
+                    smp.transform.angles[1] = angles[1];
+                    for (p = 0; p < 3; ++p) {
+                        pb.part = (uint32_t)p;
+                        CHECK(sample_mdx_points(&fmdx[p], smp.frame, pts) == 1, "sample FREDZ simulated frame");
+                        CHECK(rd_runtime_mesh_for_models(r, &pb, &ev, &smp, mnames, fmdx[p].name,
+                            fmdx[p].raw, fmdx[p].bytes, fmdx[p].vertex_count, pts, nrm) == 1,
+                            "FREDZ part skins cleanly after 1s ODE");
+                        CHECK(verify_skinned_part_valid(pts, nrm, fmdx[p].vertex_count) == 1,
+                            "FREDZ simulated verts finite & normals unit length");
+                    }
+                }
+
+                /* On clip 0, verify permuted bullet dismemberment for every limb group on live simulated corpse */
+                if (ci == 0) {
+                    rd_corpse_geometry geom;
+                    uint32_t test_bodies[5] = {2u, 4u, 7u, 10u, 13u};
+                    uint32_t expect_parts[5] = {0u, 2u, 2u, 1u, 1u};
+                    uint32_t expect_masks[5];
+                    uint32_t cio[3] = {0u, 0u, 0u};
+                    float dmg[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    int gi;
+                    expect_masks[0] = 0x03u;
+                    expect_masks[1] = fredz_specs[mi].arm_l;
+                    expect_masks[2] = fredz_specs[mi].arm_r;
+                    expect_masks[3] = fredz_specs[mi].leg_l;
+                    expect_masks[4] = fredz_specs[mi].leg_r;
+
+                    CHECK(rd_runtime_corpse_geometry(r, &b.key, &geom) == 1 && geom.count == 15u,
+                        "FREDZ corpse geometry has 15 capsules after 1s sim");
+                    for (gi = 0; gi < 5; ++gi) {
+                        uint32_t kci, hit_cap = 0u;
+                        float pt[3] = {0.0f, 0.0f, 0.0f};
+                        float dir[3] = {1.0f, 0.0f, 0.0f};
+                        uint32_t prev_mask = cio[expect_parts[gi]];
+                        int hit_ok = 0;
+                        for (kci = 0u; kci < geom.count; ++kci) {
+                            if (geom.capsules[kci].body == test_bodies[gi]) {
+                                hit_cap = kci;
+                                pt[0] = 0.5f * (geom.capsules[kci].first[0] + geom.capsules[kci].last[0]);
+                                pt[1] = 0.5f * (geom.capsules[kci].first[1] + geom.capsules[kci].last[1]);
+                                pt[2] = 0.5f * (geom.capsules[kci].first[2] + geom.capsules[kci].last[2]);
+                                hit_ok = 1;
+                                break;
+                            }
+                        }
+                        CHECK(hit_ok == 1, "found target limb capsule in FREDZ geometry");
+                        CHECK(rd_mp_bullet_dismember_geometry(&t, r, &b.key, &geom, hit_cap,
+                            pt, dir, RD_MP_WCLASS_HMG, cio, dmg) == 1,
+                            "HMG dismembers FREDZ limb capsule");
+                        CHECK((cio[expect_parts[gi]] & ~prev_mask) == expect_masks[gi],
+                            "FREDZ bullet dismember emits exact permuted limb bitmask");
+                    }
+                }
+                rd_runtime_read_faults(r, &fs);
+                CHECK(fs.count == 0u, "zero runtime faults across 1s FREDZ clip simulation");
+
+                rd_mp_tracker_destroy(&t);
+                rd_runtime_destroy(r);
+            }
+
+            /* Test all real FREDZ alt heads for this rig */
+            for (hi = 0; hi < 2; ++hi) {
+                char ah_path[128];
+                test_mdx_t ah_mdx[3];
+                const char *ah_names[3];
+                rd_runtime *r;
+                const void *craw[3] = {fmdx[0].raw, fmdx[1].raw, fmdx[2].raw};
+                uint32_t cbytes[3] = {fmdx[0].bytes, fmdx[1].bytes, fmdx[2].bytes};
+                rd_mp_tracker t;
+                rd_scene_binding b;
+                rd_death_event ev;
+                int has_rd = 0, step, p;
+                uint32_t inv0[3] = {0u, 0u, 0u};
+                float origin[3] = {0.0f, 0.0f, 24.0f};
+                float angles[3] = {0.0f, 0.0f, 0.0f};
+                rd_runtime_fault_stats fs;
+                double head_c[3] = {0.0, 0.0, 0.0}, body_c[3] = {0.0, 0.0, 0.0};
+
+                if (!fredz_specs[mi].alt_heads[hi])
+                    continue;
+                snprintf(ah_path, sizeof ah_path, "players/%s/%s",
+                    fredz_specs[mi].dir, fredz_specs[mi].alt_heads[hi]);
+                CHECK(load_mdx_from_pak(pak_path, ah_path, &ah_mdx[0]) == 1,
+                    "loaded real FREDZ alt head MDX from pak9.pak");
+                ah_mdx[1] = fmdx[1];
+                ah_mdx[2] = fmdx[2];
+                ah_names[0] = ah_path;
+                ah_names[1] = mnames[1];
+                ah_names[2] = mnames[2];
+
+                r = create_test_runtime(10.0);
+                CHECK(rd_runtime_adapt_variant_mdx(r, fredz_specs[mi].rig, base_va, rv, craw, cbytes) == 2,
+                    "adapted FREDZ base model for alt head test");
+                rd_mp_tracker_init(&t, 1u);
+
+                rd_mp_begin_snapshot(&t, 10u, 10.0);
+                rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, 0, origin, origin[2], angles, 0.0f,
+                    inv0, ah_names, &b, &ev, &has_rd);
+                rd_mp_end_snapshot(&t, r, 10.0);
+
+                rd_mp_begin_snapshot(&t, 11u, 10.1);
+                rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, 231, origin, origin[2], angles, 0.0f,
+                    inv0, ah_names, &b, &ev, &has_rd);
+                CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, ah_names, ah_mdx, 231),
+                    "FREDZ alt head spawns and activates ODE");
+                rd_mp_end_snapshot(&t, r, 10.1);
+
+                for (step = 1; step <= 30; ++step) {
+                    double now = 10.1 + step * (1.0 / 60.0);
+                    rd_runtime_frame(r, now, (uint32_t)(step + 2));
+                }
+                {
+                    static float pts[RD_RUNTIME_MAX_VERTICES][4];
+                    static float nrm[RD_RUNTIME_MAX_VERTICES][3];
+                    rd_runtime_sample smp;
+                    rd_scene_binding pb = b;
+                    uint32_t vi;
+                    memset(&smp, 0, sizeof smp);
+                    smp.frame = 236;
+                    smp.old_frame = 236;
+                    smp.fraction = 1.0;
+                    smp.transform.origin[0] = origin[0];
+                    smp.transform.origin[1] = origin[1];
+                    smp.transform.origin[2] = origin[2];
+                    for (p = 0; p < 3; ++p) {
+                        pb.part = (uint32_t)p;
+                        CHECK(sample_mdx_points(&ah_mdx[p], 236, pts) == 1, "sample FREDZ alt head sim frame");
+                        CHECK(rd_runtime_mesh_for_models(r, &pb, &ev, &smp, ah_names, ah_mdx[p].name,
+                            ah_mdx[p].raw, ah_mdx[p].bytes, ah_mdx[p].vertex_count, pts, nrm) == 1,
+                            "FREDZ alt head & body skin cleanly");
+                        CHECK(verify_skinned_part_valid(pts, nrm, ah_mdx[p].vertex_count) == 1,
+                            "FREDZ alt head skinned verts & normals valid");
+                        if (p == 0 || p == 2) {
+                            double *dst = (p == 0) ? head_c : body_c;
+                            for (vi = 0u; vi < ah_mdx[p].vertex_count; ++vi) {
+                                dst[0] += pts[vi][0];
+                                dst[1] += pts[vi][1];
+                                dst[2] += pts[vi][2];
+                            }
+                            dst[0] /= (double)ah_mdx[p].vertex_count;
+                            dst[1] /= (double)ah_mdx[p].vertex_count;
+                            dst[2] /= (double)ah_mdx[p].vertex_count;
+                        }
+                    }
+                    {
+                        double dx = head_c[0] - body_c[0];
+                        double dy = head_c[1] - body_c[1];
+                        double dz = head_c[2] - body_c[2];
+                        double dist = sqrt(dx * dx + dy * dy + dz * dz);
+                        CHECK(dist < 22.0, "FREDZ alt head stays attached near torso/neck after ODE sim");
+                    }
+                }
+                rd_runtime_read_faults(r, &fs);
+                CHECK(fs.count == 0u, "zero faults with FREDZ alt head");
+
+                rd_mp_tracker_destroy(&t);
+                rd_runtime_destroy(r);
+                free(ah_mdx[0].raw);
+            }
+
+            free(fmdx[0].raw);
+            free(fmdx[1].raw);
+            free(fmdx[2].raw);
+        }
+        printf("ragdoll_mp_test: FREDZ pak9.pak checks passed (3 models x 5 clips, 4 alt heads, all limb masks)\n");
+    }
+}
+
+static const char *find_optional_pak(const char *env_name, const char *const candidates[], int count, const char *required_entry)
+{
+    const char *env = env_name ? getenv(env_name) : NULL;
+    test_mdx_t probe;
+    int i;
+    if (env && env[0]) {
+        if (!required_entry) {
+            FILE *f = fopen(env, "rb");
+            if (f) {
+                fclose(f);
+                return env;
+            }
+        } else if (load_mdx_from_pak(env, required_entry, &probe)) {
+            free(probe.raw);
+            return env;
+        }
+    }
+    for (i = 0; i < count; ++i) {
+        if (!candidates[i])
+            continue;
+        if (!required_entry) {
+            FILE *f = fopen(candidates[i], "rb");
+            if (f) {
+                fclose(f);
+                return candidates[i];
+            }
+        } else if (load_mdx_from_pak(candidates[i], required_entry, &probe)) {
+            free(probe.raw);
+            return candidates[i];
+        }
+    }
+    return NULL;
+}
+
+static void apply_vip_fades_and_impulses(rd_runtime *r)
+{
+    static const struct {
+        const char *model;
+        unsigned int first, last;
+        double start, dur, away, vert;
+    } rows[10] = {
+        {"male_vip",      231u, 249u, 0.20, 0.10, 0.0, 3.0},
+        {"male_vip",      250u, 265u, 0.20, 0.10, 0.0, 3.0},
+        {"male_vip",      266u, 293u, 0.20, 0.10, 0.0, 3.0},
+        {"male_vip",      294u, 306u, 0.20, 0.10, 0.0, 3.0},
+        {"male_vip",      374u, 385u, 0.10, 0.10, 0.0, 2.0},
+        {"male_vip_gman", 231u, 249u, 0.25, 0.10, 0.0, 4.0},
+        {"male_vip_gman", 250u, 265u, 0.20, 0.10, 0.0, 2.0},
+        {"male_vip_gman", 266u, 293u, 0.30, 0.10, 0.0, 4.0},
+        {"male_vip_gman", 294u, 306u, 0.25, 0.10, 0.0, 2.0},
+        {"male_vip_gman", 374u, 385u, 0.35, 0.15, 0.0, 4.0}
+    };
+    int i;
+    for (i = 0; i < 10; ++i) {
+        CHECK(rd_runtime_set_clip_fade(r, rows[i].model, rows[i].first, rows[i].last, rows[i].start, rows[i].dur) == 1,
+            "configured VIP clip fade");
+        CHECK(rd_runtime_set_clip_impulse(r, rows[i].model, rows[i].first, rows[i].last, 1, rows[i].away, rows[i].vert) == 1,
+            "configured VIP clip impulse");
+    }
+}
+
+static void test_crash_vip_models_and_fades(void)
+{
+    static const char *const stock_cands[2] = {
+        "C:\\Games\\kingpin2\\crash\\pak1.pak",
+        "..\\..\\..\\Games\\kingpin2\\crash\\pak1.pak"
+    };
+    static const char *const gman_cands[6] = {
+        "C:\\Games\\kingpin2\\kpx_crash_gman.pak",
+        "C:\\Repos\\kpx\\dist\\KPX-test-win\\kpx_crash_gman.pak",
+        "C:\\Repos\\kpx\\dist\\KPX\\kpx_crash_gman.pak",
+        "C:\\Games\\kingpin2\\kpx_crash_hypov8.pak",
+        "C:\\Repos\\kpx\\dist\\KPX-test-win\\kpx_crash_hypov8.pak",
+        "C:\\Repos\\kpx\\dist\\KPX\\kpx_crash_hypov8.pak"
+    };
+    static const int clip_first[5] = {231, 250, 266, 294, 374};
+    static const int clip_last[5]  = {249, 265, 293, 306, 385};
+    static const char *const clip_names[5] = {"death1", "death2", "death3", "death4", "crouch"};
+    const char *mnames[3] = {
+        "players/male_vip/head.mdx",
+        "players/male_vip/legs.mdx",
+        "players/male_vip/body.mdx"
+    };
+    const char *paks[2];
+    const rd_runtime_asset *assets[2];
+    uint32_t rigs[2] = {RD_RIG_VIP_STOCK, RD_RIG_VIP_GMAN};
+    const char *labels[2] = {"vip_stock", "vip_gman"};
+    int vi;
+
+    paks[0] = find_optional_pak("KPX_TEST_VIP_STOCK_PAK", stock_cands, 2, "players/male_vip/body.mdx");
+    paks[1] = find_optional_pak("KPX_TEST_VIP_GMAN_PAK", gman_cands, 6, "players/male_vip/body.mdx");
+    assets[0] = rd_vip_stock_runtime_asset();
+    assets[1] = rd_vip_gman_runtime_asset();
+
+    CHECK(assets[0] != NULL && assets[1] != NULL, "VIP runtime asset accessors non-NULL");
+
+    /* Verify both variants register cleanly in independent runtimes even without external PAKs */
+    for (vi = 0; vi < 2; ++vi) {
+        rd_runtime *r = create_test_runtime(10.0);
+        CHECK(r != NULL, "created runtime for VIP registration check");
+        CHECK(rd_runtime_register_asset(r, rigs[vi], assets[vi]) == 1, "VIP asset passes valid_asset and registers");
+        CHECK(rd_runtime_find_model_tuple(r, NULL, rigs[vi], mnames) == assets[vi],
+            "find_model_tuple resolves players/male_vip/");
+        rd_runtime_destroy(r);
+    }
+
+    for (vi = 0; vi < 2; ++vi) {
+        test_mdx_t mdx[3];
+        int ci;
+        if (!paks[vi]) {
+            printf("ragdoll_mp_test: skipping %s PAK simulation (pak not present)\n", labels[vi]);
+            continue;
+        }
+        CHECK(load_mdx_from_pak(paks[vi], mnames[0], &mdx[0]) &&
+              load_mdx_from_pak(paks[vi], mnames[1], &mdx[1]) &&
+              load_mdx_from_pak(paks[vi], mnames[2], &mdx[2]),
+              "loaded Crash VIP MDX parts from PAK");
+
+        for (ci = 0; ci < 5; ++ci) {
+            rd_runtime *r = create_test_runtime(10.0);
+            rd_mp_tracker t;
+            rd_scene_binding b;
+            rd_death_event ev;
+            int has_rd = 0, step, p;
+            uint32_t inv0[3] = {0u, 0u, 0u};
+            float origin[3] = {0.0f, 0.0f, 24.0f};
+            float angles[3] = {0.0f, 30.0f, 0.0f};
+            float torso[3] = {0.0f, 0.0f, 0.0f};
+            float peak_z = -1e9f, settle_z = 0.0f;
+            double min_skin_z = 1e9, max_skin_z = -1e9;
+            double lin[3] = {0.0, 0.0, 0.0}, angv[3] = {0.0, 0.0, 0.0};
+            rd_runtime_fault_stats fs;
+
+            CHECK(r != NULL && rd_runtime_register_asset(r, rigs[vi], assets[vi]) == 1,
+                "registered VIP asset for clip simulation");
+            apply_vip_fades_and_impulses(r);
+            rd_mp_tracker_init(&t, 1u);
+            rd_mp_tracker_set_client_dismember(&t, 1);
+
+            rd_mp_begin_snapshot(&t, 10u, 10.0);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, 0, origin, origin[2], angles, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, 10.0);
+            CHECK(has_rd == 0, "living VIP has no ragdoll");
+
+            rd_mp_begin_snapshot(&t, 11u, 10.1);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, clip_first[ci], origin, origin[2], angles, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            CHECK(has_rd == 1 && ev.rig == rigs[vi], "VIP death selects expected VIP rig ID");
+            CHECK(spawn_from_binding(r, &b, &ev, mnames, mdx, clip_first[ci]), "VIP death clip spawns ODE bodies");
+            rd_runtime_release_horizontal(r, &ev.key);
+            rd_mp_end_snapshot(&t, r, 10.1);
+
+            /* Birth handover continuity (< 1.5u mean) */
+            {
+                static float raw_pts[RD_RUNTIME_MAX_VERTICES][4];
+                static float skin_pts[RD_RUNTIME_MAX_VERTICES][4];
+                static float skin_nrm[RD_RUNTIME_MAX_VERTICES][3];
+                rd_runtime_sample smp;
+                rd_scene_binding pb = b;
+                double err_sum = 0.0;
+                uint32_t err_n = 0u, k;
+                memset(&smp, 0, sizeof smp);
+                smp.frame = clip_first[ci];
+                smp.old_frame = clip_first[ci];
+                smp.fraction = 1.0;
+                smp.transform.origin[0] = origin[0];
+                smp.transform.origin[1] = origin[1];
+                smp.transform.origin[2] = origin[2];
+                smp.transform.angles[1] = angles[1];
+                for (p = 0; p < 3; ++p) {
+                    pb.part = (uint32_t)p;
+                    CHECK(sample_mdx_points(&mdx[p], clip_first[ci], raw_pts) == 1, "sample VIP raw birth frame");
+                    memcpy(skin_pts, raw_pts, mdx[p].vertex_count * sizeof(raw_pts[0]));
+                    CHECK(rd_runtime_mesh_for_models(r, &pb, &ev, &smp, mnames, mdx[p].name,
+                        mdx[p].raw, mdx[p].bytes, mdx[p].vertex_count, skin_pts, skin_nrm) == 1,
+                        "VIP birth mesh override succeeds");
+                    CHECK(verify_skinned_part_valid(skin_pts, skin_nrm, mdx[p].vertex_count) == 1,
+                        "VIP birth verts finite & normals valid");
+                    for (k = 0u; k < mdx[p].vertex_count; ++k) {
+                        double dx = skin_pts[k][0] - raw_pts[k][0];
+                        double dy = skin_pts[k][1] - raw_pts[k][1];
+                        double dz = skin_pts[k][2] - raw_pts[k][2];
+                        err_sum += sqrt(dx * dx + dy * dy + dz * dz);
+                        ++err_n;
+                    }
+                }
+                CHECK(err_n > 0u && (err_sum / (double)err_n) < 1.5,
+                    "VIP birth handover error < 1.5u mean");
+            }
+
+            /* Simulate 1.8s at 60Hz with 10Hz snapshot motion matching real MP playback */
+            for (step = 1; step <= 108; ++step) {
+                double now = 10.1 + step * (1.0 / 60.0);
+                if ((step % 6) == 0) {
+                    uint32_t tick = 11u + (uint32_t)(step / 6);
+                    int f = clip_first[ci] + (step / 6);
+                    if (f > clip_last[ci])
+                        f = clip_last[ci];
+                    rd_mp_begin_snapshot(&t, tick, now);
+                    rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, f, origin, origin[2], angles, 0.0f,
+                        inv0, mnames, &b, &ev, &has_rd);
+                    if (has_rd)
+                        rd_runtime_schedule_animation_motion(r, &b.key, &b.motion, now + 0.1, now);
+                    rd_mp_end_snapshot(&t, r, now);
+                }
+                rd_runtime_frame(r, now, (uint32_t)(step + 2));
+                if (rd_runtime_torso_origin(r, &b.key, torso)) {
+                    if (torso[2] > peak_z)
+                        peak_z = torso[2];
+                    settle_z = torso[2];
+                }
+            }
+
+            /* Verify settled mesh verts & normals */
+            {
+                static float pts[RD_RUNTIME_MAX_VERTICES][4];
+                static float nrm[RD_RUNTIME_MAX_VERTICES][3];
+                rd_runtime_sample smp;
+                rd_scene_binding pb = b;
+                uint32_t k;
+                memset(&smp, 0, sizeof smp);
+                smp.frame = clip_last[ci];
+                smp.old_frame = clip_last[ci];
+                smp.fraction = 1.0;
+                smp.transform.origin[0] = origin[0];
+                smp.transform.origin[1] = origin[1];
+                smp.transform.origin[2] = origin[2];
+                smp.transform.angles[1] = angles[1];
+                for (p = 0; p < 3; ++p) {
+                    pb.part = (uint32_t)p;
+                    CHECK(sample_mdx_points(&mdx[p], clip_last[ci], pts) == 1, "sample VIP settled frame");
+                    CHECK(rd_runtime_mesh_for_models(r, &pb, &ev, &smp, mnames, mdx[p].name,
+                        mdx[p].raw, mdx[p].bytes, mdx[p].vertex_count, pts, nrm) == 1,
+                        "VIP settled mesh skins cleanly");
+                    CHECK(verify_skinned_part_valid(pts, nrm, mdx[p].vertex_count) == 1,
+                        "VIP settled verts finite & normals valid");
+                    for (k = 0u; k < mdx[p].vertex_count; ++k) {
+                        double wz = (double)pts[k][2] + (double)origin[2];
+                        if (wz < min_skin_z) min_skin_z = wz;
+                        if (wz > max_skin_z) max_skin_z = wz;
+                    }
+                }
+            }
+
+            rd_runtime_read_faults(r, &fs);
+            CHECK(fs.count == 0u, "zero runtime faults across 1.8s VIP simulation");
+            CHECK(settle_z > 0.0f && settle_z < 24.0f, "VIP torso settles cleanly on floor (0 < z < 24)");
+            CHECK(peak_z < 72.0f, "VIP does not rocket toward ceiling");
+            CHECK(rd_runtime_body_motion(r, &b.key, 0, lin, angv) == 1, "VIP torso velocity readable");
+            printf("  %s %-6s: peak_z=%5.1fu settle_z=%4.1fu skin_z=[%5.1f,%5.1f] end_v=%.2fm/s\n",
+                labels[vi], clip_names[ci], peak_z, settle_z, min_skin_z, max_skin_z,
+                sqrt(lin[0]*lin[0] + lin[1]*lin[1] + lin[2]*lin[2]));
+
+            /* Dismemberment guard verification on clip 0 */
+            if (ci == 0) {
+                rd_corpse_geometry geom;
+                uint32_t blast_out[3] = {0u, 0u, 0u};
+                int rmask = 0, nrem;
+                uint32_t cio[3] = {0u, 0u, 0u};
+                float dmg[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                float dir[3] = {1.0f, 0.0f, 0.0f};
+                uint32_t kci;
+
+                CHECK(rd_runtime_corpse_geometry(r, &b.key, &geom) == 1 && geom.count == 15u,
+                    "VIP corpse geometry exposes all 15 capsules");
+
+                nrem = rd_mp_compute_blast_dismember(&geom, geom.center, 120.0f, 120.0f,
+                    NULL, NULL, inv0, blast_out, &rmask, NULL, NULL);
+                if (vi == 0) {
+                    /* Stock VIP: head (part 0) MAY decapitate, legs/body (parts 1 & 2) MUST NEVER hide subobject 0 */
+                    CHECK(blast_out[1] == 0u && blast_out[2] == 0u,
+                        "Stock VIP blast never hides whole-mesh legs.mdx or body.mdx");
+                    CHECK((blast_out[0] & 0x01u) != 0u && nrem == 1,
+                        "Stock VIP blast only allows head decapitation");
+                } else {
+                    /* Hypov8/G-Man VIP: hands share head.mdx subobject 0, so NOTHING may client-dismember */
+                    CHECK(nrem == 0 && rmask == 0 &&
+                          blast_out[0] == 0u && blast_out[1] == 0u && blast_out[2] == 0u,
+                        "Hypov8/G-Man VIP blast refuses all client dismemberment (protects hands/suit/backpack)");
+                }
+
+                /* Bullet dismemberment against arm (body 4), hand (body 5), leg (body 10), and head (body 2) */
+                for (kci = 0u; kci < geom.count; ++kci) {
+                    uint32_t bd = geom.capsules[kci].body;
+                    float pt[3];
+                    int ret;
+                    if (bd != 4u && bd != 5u && bd != 10u && bd != 2u)
+                        continue;
+                    pt[0] = 0.5f * (geom.capsules[kci].first[0] + geom.capsules[kci].last[0]);
+                    pt[1] = 0.5f * (geom.capsules[kci].first[1] + geom.capsules[kci].last[1]);
+                    pt[2] = 0.5f * (geom.capsules[kci].first[2] + geom.capsules[kci].last[2]);
+                    ret = rd_mp_bullet_dismember_geometry(&t, r, &b.key, &geom, kci,
+                        pt, dir, RD_MP_WCLASS_HMG, cio, dmg);
+                    if (bd == 2u && vi == 0) {
+                        CHECK(ret == 1 && (cio[0] & 0x01u) != 0u && cio[1] == 0u && cio[2] == 0u,
+                            "Stock VIP HMG headshot decapitates head only without hiding torso/legs");
+                        CHECK((rd_runtime_body_mask(r, &b.key) & (1u << 2)) == 0u &&
+                              (rd_runtime_body_mask(r, &b.key) & (1u << 1)) != 0u,
+                            "Stock VIP decapitation removes only head physics body");
+                    } else {
+                        CHECK(ret == 0, "VIP whole-mesh limb/shared-head bullet dismemberment refused");
+                    }
+                }
+                if (vi == 1) {
+                    CHECK(cio[0] == 0u && cio[1] == 0u && cio[2] == 0u,
+                        "Hypov8/G-Man VIP bullet dismemberment leaves all 3 parts visible");
+                }
+            }
+
+            rd_mp_tracker_destroy(&t);
+            rd_runtime_destroy(r);
+        }
+
+        /* Verify fade_matches actually distinguishes male_vip vs male_vip_gman:
+         * set one profile to 0.0s immediate drop and the other to 2.0s hold, and verify they differ. */
+        {
+            rd_runtime *r_fast = create_test_runtime(20.0);
+            rd_runtime *r_hold = create_test_runtime(20.0);
+            rd_mp_tracker tf, th;
+            rd_scene_binding bf, bh;
+            rd_death_event evf, evh;
+            int hf = 0, hh = 0, step;
+            uint32_t inv0[3] = {0u, 0u, 0u};
+            float origin[3] = {0.0f, 0.0f, 24.0f};
+            float angles[3] = {0.0f, 0.0f, 0.0f};
+            float tf_pos[3] = {0}, th_pos[3] = {0};
+            const char *self_model = (vi == 0) ? "male_vip" : "male_vip_gman";
+            const char *other_model = (vi == 0) ? "male_vip_gman" : "male_vip";
+            int test_frame = (vi == 0) ? 231 : 250; /* Stock death1 / G-Man death2 backward leap */
+
+            rd_runtime_register_asset(r_fast, rigs[vi], assets[vi]);
+            rd_runtime_register_asset(r_hold, rigs[vi], assets[vi]);
+            /* r_fast: self releases immediately (0.0s), other holds (2.0s) */
+            rd_runtime_set_clip_fade(r_fast, self_model, (unsigned int)test_frame, (unsigned int)(test_frame + 18), 0.0, 0.0);
+            rd_runtime_set_clip_fade(r_fast, other_model, (unsigned int)test_frame, (unsigned int)(test_frame + 18), 2.0, 0.0);
+            /* r_hold: self holds (2.0s), other releases immediately (0.0s) */
+            rd_runtime_set_clip_fade(r_hold, self_model, (unsigned int)test_frame, (unsigned int)(test_frame + 18), 2.0, 0.0);
+            rd_runtime_set_clip_fade(r_hold, other_model, (unsigned int)test_frame, (unsigned int)(test_frame + 18), 0.0, 0.0);
+            if (vi == 1) {
+                /* death2 last frame is 265, not 268 */
+                rd_runtime_set_clip_fade(r_fast, self_model, 250u, 265u, 0.0, 0.0);
+                rd_runtime_set_clip_fade(r_fast, other_model, 250u, 265u, 2.0, 0.0);
+                rd_runtime_set_clip_fade(r_hold, self_model, 250u, 265u, 2.0, 0.0);
+                rd_runtime_set_clip_fade(r_hold, other_model, 250u, 265u, 0.0, 0.0);
+            }
+
+            rd_mp_tracker_init(&tf, 1u);
+            rd_mp_tracker_init(&th, 1u);
+            rd_mp_begin_snapshot(&tf, 10u, 20.0);
+            rd_mp_observe_entity(&tf, r_fast, 1u, 1, 0, 255, 0, 0, 0, origin, origin[2], angles, 0.0f, inv0, mnames, &bf, &evf, &hf);
+            rd_mp_end_snapshot(&tf, r_fast, 20.0);
+            rd_mp_begin_snapshot(&th, 10u, 20.0);
+            rd_mp_observe_entity(&th, r_hold, 1u, 1, 0, 255, 0, 0, 0, origin, origin[2], angles, 0.0f, inv0, mnames, &bh, &evh, &hh);
+            rd_mp_end_snapshot(&th, r_hold, 20.0);
+
+            rd_mp_begin_snapshot(&tf, 11u, 20.1);
+            rd_mp_observe_entity(&tf, r_fast, 1u, 1, 0, 255, 0, 0, test_frame, origin, origin[2], angles, 0.0f, inv0, mnames, &bf, &evf, &hf);
+            spawn_from_binding(r_fast, &bf, &evf, mnames, mdx, test_frame);
+            rd_runtime_release_horizontal(r_fast, &evf.key);
+            rd_mp_end_snapshot(&tf, r_fast, 20.1);
+
+            rd_mp_begin_snapshot(&th, 11u, 20.1);
+            rd_mp_observe_entity(&th, r_hold, 1u, 1, 0, 255, 0, 0, test_frame, origin, origin[2], angles, 0.0f, inv0, mnames, &bh, &evh, &hh);
+            spawn_from_binding(r_hold, &bh, &evh, mnames, mdx, test_frame);
+            rd_runtime_release_horizontal(r_hold, &evh.key);
+            rd_mp_end_snapshot(&th, r_hold, 20.1);
+
+            for (step = 1; step <= 24; ++step) {
+                double now = 20.1 + step * (1.0 / 60.0);
+                if ((step % 6) == 0) {
+                    uint32_t tk = 11u + (uint32_t)(step / 6);
+                    int f = test_frame + (step / 6);
+                    rd_mp_begin_snapshot(&tf, tk, now);
+                    rd_mp_observe_entity(&tf, r_fast, 1u, 1, 0, 255, 0, 0, f, origin, origin[2], angles, 0.0f, inv0, mnames, &bf, &evf, &hf);
+                    rd_runtime_schedule_animation_motion(r_fast, &bf.key, &bf.motion, now + 0.1, now);
+                    rd_mp_end_snapshot(&tf, r_fast, now);
+                    rd_mp_begin_snapshot(&th, tk, now);
+                    rd_mp_observe_entity(&th, r_hold, 1u, 1, 0, 255, 0, 0, f, origin, origin[2], angles, 0.0f, inv0, mnames, &bh, &evh, &hh);
+                    rd_runtime_schedule_animation_motion(r_hold, &bh.key, &bh.motion, now + 0.1, now);
+                    rd_mp_end_snapshot(&th, r_hold, now);
+                }
+                rd_runtime_frame(r_fast, now, (uint32_t)(step + 2));
+                rd_runtime_frame(r_hold, now, (uint32_t)(step + 2));
+            }
+            CHECK(rd_runtime_torso_origin(r_fast, &bf.key, tf_pos) == 1 &&
+                  rd_runtime_torso_origin(r_hold, &bh.key, th_pos) == 1,
+                "fade discrimination torso origins readable");
+            {
+                float d = sqrtf((tf_pos[0] - th_pos[0]) * (tf_pos[0] - th_pos[0]) +
+                                (tf_pos[1] - th_pos[1]) * (tf_pos[1] - th_pos[1]) +
+                                (tf_pos[2] - th_pos[2]) * (tf_pos[2] - th_pos[2]));
+                CHECK(d > 1.0f, "fade_matches distinguishes male_vip vs male_vip_gman cleanly");
+            }
+
+            rd_mp_tracker_destroy(&tf);
+            rd_mp_tracker_destroy(&th);
+            rd_runtime_destroy(r_fast);
+            rd_runtime_destroy(r_hold);
+        }
+
+        free(mdx[0].raw);
+        free(mdx[1].raw);
+        free(mdx[2].raw);
+        printf("ragdoll_mp_test: %s checks passed (all 5 clips + dismemberment guard + fade isolation)\n", labels[vi]);
+    }
+}
+
 int main(void)
 {
     test_all_mp_models_and_clips();
@@ -3531,6 +4610,8 @@ int main(void)
     test_mp_carrier_wall_stop_explosion_and_zero_kick();
     test_mp_charging_stop_and_separate_impactscales();
     test_mp_charging_shootback_pointblank_and_unmatched_blood();
+    test_hd_repositioned_adapter_and_dismember();
+    test_crash_vip_models_and_fades();
 
     if (g_fails == 0) {
         printf("ragdoll_mp_test: ALL PASSED\n");

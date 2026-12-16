@@ -116,10 +116,24 @@ typedef struct rd_runtime_fade_s {
     double start,duration,impulse_away,impulse_vertical;
     int has_fade,has_impulse;
 } rd_runtime_fade;
+typedef struct rd_owned_asset_s {
+    struct rd_owned_asset_s *next;
+    rd_runtime_asset asset;
+    rd_skin_pose *poses;
+    double *weights;
+    uint32_t *faces;
+    uint32_t *normal_groups;
+    uint32_t *vertex_objects;
+    uint32_t *face_parts;
+    uint32_t *face_objects;
+    rd_runtime_region *regions;
+    rd_runtime_damage_region *damage_regions;
+} rd_owned_asset;
 struct rd_runtime_s {
     const rd_runtime_asset *asset;
     struct {uint32_t rig;const rd_runtime_asset *asset;} assets[RD_RUNTIME_MAX_ASSETS];
     unsigned int asset_count;
+    rd_owned_asset *owned_assets;
     rd_physics_world *world;
     rd_clock clock;
     double fraction;
@@ -360,6 +374,28 @@ static int has_head_basename(const char *path)
     len=strlen(base);
     return len>=8&&strstr(base,"head")!=NULL&&!strcmp(base+len-4,".mdx");
 }
+static int mdx_is_hd_frame(uint32_t frame_size,uint32_t vertex_count)
+{
+    return vertex_count>0u&&frame_size==40u+7u*vertex_count;
+}
+static void decode_mdx_frame_vert(const unsigned char *frame_ptr,const float frame_xf[6],
+    uint32_t vertex_index,uint32_t vertex_count,int is_hd,double out[3])
+{
+    const unsigned char *v4=frame_ptr+40u+(size_t)vertex_index*4u;
+    const signed char *v3=is_hd
+        ?(const signed char *)(frame_ptr+40u+(size_t)vertex_count*4u+(size_t)vertex_index*3u)
+        :NULL;
+    unsigned int k;
+    for(k=0;k<3u;++k){
+        double p=(double)v4[k];
+        if(v3){
+            p+=(double)v3[k]/256.0;
+            if(p<0.0)p=0.0;
+            else if(p>255.0)p=255.0;
+        }
+        out[k]=p*(double)frame_xf[k]+(double)frame_xf[3u+k];
+    }
+}
 static int alt_head_matches(const rd_runtime_asset *asset,const rd_runtime_part *p,const char *name,
     const void *raw,uint32_t bytes,uint32_t count,uint32_t *out_frame_size,uint32_t *out_frames_offset)
 {
@@ -369,7 +405,7 @@ static int alt_head_matches(const rd_runtime_asset *asset,const rd_runtime_part 
        !raw||!count||count>RD_ALT_HEAD_MAX_VERTICES||bytes<sizeof h)return 0;
     memcpy(h,raw,sizeof h);
     if(h[0]!=0x58504449||h[1]!=4||h[6]!=(int32_t)count||h[9]!=(int32_t)asset->frames||h[22]!=(int32_t)bytes||
-       h[4]<40+4*(int32_t)count||h[15]<(int32_t)sizeof h||
+       (h[4]!=40+4*(int32_t)count&&h[4]!=40+7*(int32_t)count)||h[15]<(int32_t)sizeof h||
        (uint64_t)(uint32_t)h[15]+(uint64_t)asset->frames*(uint64_t)(uint32_t)h[4]>bytes)return 0;
     *out_frame_size=(uint32_t)h[4];
     *out_frames_offset=(uint32_t)h[15];
@@ -465,13 +501,22 @@ void rd_runtime_read_faults(const rd_runtime *r,rd_runtime_fault_stats *out)
 {if(out){memset(out,0,sizeof *out);if(r)*out=r->faults;}}
 uint32_t rd_runtime_actor_fault(const rd_runtime *r,const rd_entity_key *key)
 {rd_runtime_actor *a=lookup(r,key);return a?a->fault:0;}
+static void free_owned_asset(rd_owned_asset *o)
+{
+    if(!o)return;
+    free(o->poses);free(o->weights);free(o->faces);free(o->normal_groups);
+    free(o->vertex_objects);free(o->face_parts);free(o->face_objects);
+    free(o->regions);free(o->damage_regions);free(o);
+}
 void rd_runtime_destroy(rd_runtime *r)
 {
     unsigned int i;if(!r)return;
     for(i=0;i<RD_RUNTIME_MAX_ACTORS;++i)if(r->actors[i])rd_runtime_remove(r,&r->actors[i]->key);
     while(r->movers)rd_runtime_remove_mover(r,r->movers);
     while(r->extra_fades){rd_runtime_fade *next=r->extra_fades->next;free(r->extra_fades);r->extra_fades=next;}
-    rd_physics_destroy(r->world);free(r);
+    rd_physics_destroy(r->world);
+    while(r->owned_assets){rd_owned_asset *next=r->owned_assets->next;free_owned_asset(r->owned_assets);r->owned_assets=next;}
+    free(r);
 }
 int rd_runtime_add_convex(rd_runtime *r,const rd_convex *shape)
 {return r&&!r->failed&&rd_physics_add_convex(r->world,shape);}
@@ -578,6 +623,12 @@ static int fade_matches(const rd_runtime_fade *f,const rd_runtime_actor *a)
 {
     const rd_runtime_clip *clip=rd_runtime_asset_clip(a->asset,a->clip);char prefix1[96],prefix2[96];unsigned int i;
     if(!clip||clip->first_frame!=f->first||clip->last_frame!=f->last)return 0;
+    if(!strcmp(f->model,"male_vip")||!strcmp(f->model,"male_vip_gman")){
+        const rd_runtime_part *bp=part_for(a->asset,2);
+        int want_hd=!strcmp(f->model,"male_vip_gman");
+        if(!bp||strncmp(bp->name,"players/male_vip/",17))return 0;
+        return mdx_is_hd_frame(bp->frame_size,bp->vertices)==want_hd;
+    }
     if(strchr(f->model,'/'))snprintf(prefix1,sizeof prefix1,"%s/",f->model);
     else{snprintf(prefix1,sizeof prefix1,"models/actors/%s/",f->model);snprintf(prefix2,sizeof prefix2,"players/%s/",f->model);}
     for(i=0;i<3;++i)if(a->asset->parts[i].slot==1)
@@ -585,10 +636,17 @@ static int fade_matches(const rd_runtime_fade *f,const rd_runtime_actor *a)
             (!strchr(f->model,'/')&&!strncmp(a->asset->parts[i].name,prefix2,strlen(prefix2)));
     return 0;
 }
-static unsigned int count_lost_limbs(const uint32_t hidden[3])
+static unsigned int count_lost_limbs(const rd_runtime_asset *asset,const uint32_t hidden[3])
 {
-    unsigned int n=0;
+    unsigned int i,n=0;
     if(!hidden)return 0;
+    if(asset&&asset->regions&&asset->region_count){
+        for(i=0;i<asset->region_count;++i){
+            const rd_runtime_region *reg=asset->regions+i;
+            if(reg->slot<3u&&(hidden[reg->slot]&reg->hidden_objects)==reg->hidden_objects)++n;
+        }
+        return n;
+    }
     if(hidden[0]&0x03u)++n;
     if(hidden[1]&0x0eu)++n;
     if(hidden[1]&0x70u)++n;
@@ -1031,7 +1089,7 @@ int rd_runtime_visibility(rd_runtime *r,const rd_entity_key *key,const uint32_t 
         if(a->body&&!rd_physics_set_rolling_friction(a->body,actor_rolling(r,a)))return -1;
     }
     memcpy(a->hidden,hidden,sizeof a->hidden);
-    if(!a->free_ragdoll&&count_lost_limbs(hidden)>=2u){
+    if(!a->free_ragdoll&&count_lost_limbs(a->asset,hidden)>=2u){
         a->free_ragdoll=1;
         if(a->body&&!apply_actor_tuning(r,a))return -1;
         if(a->frozen)a->frozen_tracking=0;
@@ -1386,6 +1444,430 @@ static int model_matches(const rd_runtime_asset *asset,const rd_runtime_part *p,
     hash=hash_span(hash,data+p->metadata_offset,4*p->vertices);
     return hash==p->immutable_hash;
 }
+typedef struct {
+    double cost[6][6];
+    double best_sum;
+    double best_max;
+    unsigned int cur[6];
+    unsigned int best[6];
+    unsigned char used[6];
+} rd_perm6_search;
+static void perm6_dfs(rd_perm6_search *s,unsigned int depth,double sum,double cur_max)
+{
+    unsigned int c;
+    if(sum>=s->best_sum)return;
+    if(depth==6u){
+        s->best_sum=sum;s->best_max=cur_max;
+        memcpy(s->best,s->cur,sizeof s->best);
+        return;
+    }
+    for(c=0;c<6u;++c){
+        double d,nm;
+        if(s->used[c])continue;
+        d=s->cost[depth][c];
+        nm=d>cur_max?d:cur_max;
+        s->used[c]=1u;s->cur[depth]=c;
+        perm6_dfs(s,depth+1u,sum+d,nm);
+        s->used[c]=0u;
+    }
+}
+static int assign_limb_subobjects(const double subobj_cent[6][3],const int subobj_present[6],
+    const rd_skin_pose *poses0,unsigned int body_base,unsigned int out_body_to_so[6])
+{
+    rd_perm6_search s;
+    unsigned int bi,si,k;
+    for(si=0;si<6u;++si)if(!subobj_present[si])return 0;
+    memset(&s,0,sizeof s);
+    s.best_sum=DBL_MAX;s.best_max=DBL_MAX;
+    for(bi=0;bi<6u;++bi){
+        for(si=0;si<6u;++si){
+            double d2=0.0;
+            for(k=0;k<3u;++k){
+                double diff=subobj_cent[si][k]-poses0[body_base+bi].position[k];
+                d2+=diff*diff;
+            }
+            s.cost[bi][si]=sqrt(d2);
+        }
+    }
+    perm6_dfs(&s,0u,0.0,0.0);
+    if(s.best_sum>=DBL_MAX||s.best_max>16.0)return 0;
+    for(bi=0;bi<6u;++bi)out_body_to_so[bi]=1u+s.best[bi];
+    return 1;
+}
+int rd_runtime_adapt_variant_mdx(rd_runtime *r,uint32_t rig,const rd_runtime_asset *base_variant,
+    const float (*stock_rest_vertices)[3],const void *const raw[3],const uint32_t bytes[3])
+{
+    int32_t hdr[3][23];
+    uint32_t vcount[3],fsize[3],fofs[3],cofs[3],cwords[3],mofs[3];
+    int is_hd[3];
+    unsigned int slot_idx,pi,i,j,k,f,b;
+    uint32_t total_verts=0u,total_tris=0u;
+    int all_stock=1;
+    int asset_slot=-1;
+    rd_owned_asset *owned=NULL;
+    double (*custom_v0)[3]=NULL;
+    double *shifts=NULL;
+    const rd_runtime_part *stock_body,*stock_legs,*new_body,*new_legs;
+    uint32_t stock_b0[RD_RUNTIME_MAX_VERTICES],stock_l0[RD_RUNTIME_MAX_VERTICES];
+    uint32_t custom_b0[RD_RUNTIME_MAX_VERTICES],custom_l0[RD_RUNTIME_MAX_VERTICES];
+    uint32_t nb0_s=0u,nl0_s=0u,nb0_c=0u,nl0_c=0u;
+    unsigned int arm_so[6],leg_so[6];
+    unsigned int body_so_to_body[8],legs_so_to_body[8];
+    const rd_skin_pose *poses0;
+
+    if(!r||r->failed||!rig||!base_variant||!stock_rest_vertices||!raw||!bytes)return 0;
+    if(base_variant->bodies!=15u||!base_variant->frames||base_variant->pose_indices)return 0;
+
+    for(i=0;i<r->asset_count;++i){
+        if(r->assets[i].rig==rig&&r->assets[i].asset==base_variant){asset_slot=(int)i;break;}
+    }
+    if(asset_slot<0)return 0;
+
+    for(slot_idx=0;slot_idx<3u;++slot_idx){
+        const rd_runtime_part *bp=part_for(base_variant,slot_idx);
+        const unsigned char *data=(const unsigned char *)raw[slot_idx];
+        uint32_t blen=bytes[slot_idx];
+        if(!bp||!data||blen<sizeof hdr[slot_idx])return 0;
+        memcpy(hdr[slot_idx],data,sizeof hdr[slot_idx]);
+        if(hdr[slot_idx][0]!=0x58504449||hdr[slot_idx][1]!=4||
+           hdr[slot_idx][6]<=0||hdr[slot_idx][9]!=(int32_t)base_variant->frames||
+           hdr[slot_idx][22]!=(int32_t)blen)return 0;
+        vcount[slot_idx]=(uint32_t)hdr[slot_idx][6];
+        fsize[slot_idx]=(uint32_t)hdr[slot_idx][4];
+        fofs[slot_idx]=(uint32_t)hdr[slot_idx][15];
+        cofs[slot_idx]=(uint32_t)hdr[slot_idx][16];
+        cwords[slot_idx]=(uint32_t)hdr[slot_idx][8];
+        mofs[slot_idx]=(uint32_t)hdr[slot_idx][17];
+        if(fsize[slot_idx]!=40u+4u*vcount[slot_idx]&&fsize[slot_idx]!=40u+7u*vcount[slot_idx])return 0;
+        is_hd[slot_idx]=mdx_is_hd_frame(fsize[slot_idx],vcount[slot_idx]);
+        if((uint64_t)fofs[slot_idx]+(uint64_t)base_variant->frames*(uint64_t)fsize[slot_idx]>blen||
+           (uint64_t)cofs[slot_idx]+4u*(uint64_t)cwords[slot_idx]>blen||
+           (uint64_t)mofs[slot_idx]+4u*(uint64_t)vcount[slot_idx]>blen)return 0;
+        if(!model_matches(base_variant,bp,bp->name,data,blen,vcount[slot_idx]))all_stock=0;
+        total_verts+=vcount[slot_idx];
+    }
+    if(all_stock)return 1;
+    if(!total_verts||total_verts>RD_RUNTIME_MAX_VERTICES)return 0;
+
+    /* Pass 1: count emitted triangles across all 3 parts' glcmds. */
+    for(pi=0;pi<3u;++pi){
+        uint32_t s=base_variant->parts[pi].slot;
+        const unsigned char *data=(const unsigned char *)raw[s];
+        uint32_t p=cofs[s],end=cofs[s]+cwords[s]*4u;
+        while(p+4u<=end){
+            int32_t cnt=0,obj=0;uint32_t n;
+            memcpy(&cnt,data+p,4);p+=4u;
+            if(!cnt)break;
+            if(p+4u>end)return 0;
+            memcpy(&obj,data+p,4);p+=4u;
+            n=(uint32_t)(cnt<0?-cnt:cnt);
+            if(obj<0||obj>=8||p+n*12u>end)return 0;
+            if(n>=3u)total_tris+=(n-2u);
+            p+=n*12u;
+        }
+    }
+    if(!total_tris||total_tris>4096u)return 0;
+
+    owned=(rd_owned_asset *)calloc(1,sizeof *owned);
+    custom_v0=(double (*)[3])calloc(total_verts,sizeof *custom_v0);
+    shifts=(double *)calloc((size_t)base_variant->frames*3u,sizeof *shifts);
+    if(!owned||!custom_v0||!shifts)goto fail;
+
+    owned->poses=(rd_skin_pose *)calloc((size_t)base_variant->frames*base_variant->bodies,sizeof *owned->poses);
+    owned->weights=(double *)calloc((size_t)total_verts*base_variant->bodies,sizeof *owned->weights);
+    owned->faces=(uint32_t *)calloc((size_t)total_tris*3u,sizeof *owned->faces);
+    owned->normal_groups=(uint32_t *)calloc(total_verts,sizeof *owned->normal_groups);
+    owned->vertex_objects=(uint32_t *)calloc(total_verts,sizeof *owned->vertex_objects);
+    owned->face_parts=(uint32_t *)calloc(total_tris,sizeof *owned->face_parts);
+    owned->face_objects=(uint32_t *)calloc(total_tris,sizeof *owned->face_objects);
+    owned->regions=(rd_runtime_region *)calloc(5u,sizeof *owned->regions);
+    owned->damage_regions=(rd_runtime_damage_region *)calloc(base_variant->bodies,sizeof *owned->damage_regions);
+    if(!owned->poses||!owned->weights||!owned->faces||!owned->normal_groups||
+       !owned->vertex_objects||!owned->face_parts||!owned->face_objects||
+       !owned->regions||!owned->damage_regions)goto fail;
+
+    owned->asset=*base_variant;
+    owned->asset.vertices=total_verts;
+    owned->asset.triangles=total_tris;
+    owned->asset.poses=owned->poses;
+    owned->asset.weights=owned->weights;
+    owned->asset.faces=owned->faces;
+    owned->asset.normal_groups=owned->normal_groups;
+    owned->asset.vertex_objects=owned->vertex_objects;
+    owned->asset.face_parts=owned->face_parts;
+    owned->asset.face_objects=owned->face_objects;
+    owned->asset.region_count=5u;
+    owned->asset.regions=owned->regions;
+    owned->asset.damage_regions=owned->damage_regions;
+
+    /* Pass 2: populate part descriptors, hashes, vertex_objects, faces, and frame-0 verts. */
+    {
+        uint32_t v_off=0u,t_off=0u;
+        for(pi=0;pi<3u;++pi){
+            uint32_t s=base_variant->parts[pi].slot;
+            const unsigned char *data=(const unsigned char *)raw[s];
+            rd_runtime_part *np=&owned->asset.parts[pi];
+            uint32_t p=cofs[s],end=cofs[s]+cwords[s]*4u;
+            uint64_t hash;
+            float f0_xf[6];
+            const unsigned char *f0_ptr=data+fofs[s];
+
+            np->name=base_variant->parts[pi].name;
+            np->slot=s;
+            np->first_vertex=v_off;
+            np->vertices=vcount[s];
+            np->bytes=bytes[s];
+            np->frame_size=fsize[s];
+            np->frames_offset=fofs[s];
+            np->commands_offset=cofs[s];
+            np->command_words=cwords[s];
+            np->metadata_offset=mofs[s];
+            hash=hash_span(UINT64_C(14695981039346656037),data+fofs[s],base_variant->frames*fsize[s]);
+            hash=hash_span(hash,data+cofs[s],4u*cwords[s]);
+            hash=hash_span(hash,data+mofs[s],4u*vcount[s]);
+            np->immutable_hash=hash;
+
+            while(p+4u<=end){
+                int32_t cnt=0,obj=0;uint32_t n,m,prev0=0u,prev1=0u;int fan;
+                memcpy(&cnt,data+p,4);p+=4u;
+                if(!cnt)break;
+                fan=(cnt<0);n=(uint32_t)(fan?-cnt:cnt);
+                memcpy(&obj,data+p,4);p+=4u;
+                for(m=0;m<n;++m){
+                    int32_t vi=0;uint32_t gv;
+                    memcpy(&vi,data+p+8u,4);p+=12u;
+                    if(vi<0||(uint32_t)vi>=vcount[s])goto fail;
+                    gv=v_off+(uint32_t)vi;
+                    owned->vertex_objects[gv]|=(1u<<(uint32_t)obj);
+                    if(m==0u)prev0=gv;
+                    else if(m==1u)prev1=gv;
+                    else{
+                        if(t_off>=total_tris)goto fail;
+                        if(fan){
+                            owned->faces[3u*t_off+0u]=prev0;
+                            owned->faces[3u*t_off+1u]=prev1;
+                            owned->faces[3u*t_off+2u]=gv;
+                            prev1=gv;
+                        }else{
+                            if((m&1u)==0u){
+                                owned->faces[3u*t_off+0u]=prev0;
+                                owned->faces[3u*t_off+1u]=prev1;
+                                owned->faces[3u*t_off+2u]=gv;
+                            }else{
+                                owned->faces[3u*t_off+0u]=prev1;
+                                owned->faces[3u*t_off+1u]=prev0;
+                                owned->faces[3u*t_off+2u]=gv;
+                            }
+                            prev0=prev1;prev1=gv;
+                        }
+                        owned->face_parts[t_off]=s;
+                        owned->face_objects[t_off]=(1u<<(uint32_t)obj);
+                        ++t_off;
+                    }
+                }
+            }
+            memcpy(f0_xf,f0_ptr,sizeof f0_xf);
+            for(i=0;i<vcount[s];++i){
+                uint32_t gv=v_off+i;
+                owned->normal_groups[gv]=gv;
+                if(!owned->vertex_objects[gv]){
+                    uint32_t vinfo=0u;
+                    memcpy(&vinfo,data+mofs[s]+i*4u,4);
+                    owned->vertex_objects[gv]=(vinfo&0xffu)?(vinfo&0xffu):1u;
+                }
+                decode_mdx_frame_vert(f0_ptr,f0_xf,i,vcount[s],is_hd[s],custom_v0[gv]);
+            }
+            v_off+=vcount[s];
+        }
+        if(t_off!=total_tris)goto fail;
+    }
+
+    /* Pass 3: collect torso (body so0) and pelvis (legs so0) vertex lists to track per-frame shift. */
+    stock_body=part_for(base_variant,2u);
+    stock_legs=part_for(base_variant,1u);
+    new_body=part_for(&owned->asset,2u);
+    new_legs=part_for(&owned->asset,1u);
+    if(!stock_body||!stock_legs||!new_body||!new_legs)goto fail;
+
+    for(i=0;i<stock_body->vertices;++i)
+        if(base_variant->vertex_objects[stock_body->first_vertex+i]&1u)
+            stock_b0[nb0_s++]=stock_body->first_vertex+i;
+    for(i=0;i<stock_legs->vertices;++i)
+        if(base_variant->vertex_objects[stock_legs->first_vertex+i]&1u)
+            stock_l0[nl0_s++]=stock_legs->first_vertex+i;
+    for(i=0;i<new_body->vertices;++i)
+        if(owned->vertex_objects[new_body->first_vertex+i]&1u)
+            custom_b0[nb0_c++]=i;
+    for(i=0;i<new_legs->vertices;++i)
+        if(owned->vertex_objects[new_legs->first_vertex+i]&1u)
+            custom_l0[nl0_c++]=i;
+    if(!nb0_s||!nl0_s||!nb0_c||!nl0_c)goto fail;
+
+    poses0=base_variant->poses;
+    for(f=0;f<base_variant->frames;++f){
+        const rd_skin_pose *pf=base_variant->poses+(size_t)f*base_variant->bodies;
+        rd_skin_prepared sp;
+        double sb[3]={0,0,0},sl[3]={0,0,0},cb[3]={0,0,0},cl[3]={0,0,0};
+        const unsigned char *bf_ptr=(const unsigned char *)raw[2]+fofs[2]+(size_t)f*fsize[2];
+        const unsigned char *lf_ptr=(const unsigned char *)raw[1]+fofs[1]+(size_t)f*fsize[1];
+        float bf_xf[6],lf_xf[6];
+        double sh[3];
+
+        if(!rd_skin_prepare(base_variant->bodies,poses0,pf,&sp))goto fail;
+        for(i=0;i<nb0_s;++i){
+            double rv[3]={stock_rest_vertices[stock_b0[i]][0],stock_rest_vertices[stock_b0[i]][1],stock_rest_vertices[stock_b0[i]][2]};
+            double out[3];
+            if(!rd_skin_vertex_prepared(rv,NULL,base_variant->weights+(size_t)stock_b0[i]*base_variant->bodies,
+                base_variant->bodies,&sp,out,NULL))goto fail;
+            for(k=0;k<3u;++k)sb[k]+=out[k];
+        }
+        for(i=0;i<nl0_s;++i){
+            double rv[3]={stock_rest_vertices[stock_l0[i]][0],stock_rest_vertices[stock_l0[i]][1],stock_rest_vertices[stock_l0[i]][2]};
+            double out[3];
+            if(!rd_skin_vertex_prepared(rv,NULL,base_variant->weights+(size_t)stock_l0[i]*base_variant->bodies,
+                base_variant->bodies,&sp,out,NULL))goto fail;
+            for(k=0;k<3u;++k)sl[k]+=out[k];
+        }
+        memcpy(bf_xf,bf_ptr,sizeof bf_xf);
+        memcpy(lf_xf,lf_ptr,sizeof lf_xf);
+        for(i=0;i<nb0_c;++i){
+            double out[3];
+            decode_mdx_frame_vert(bf_ptr,bf_xf,custom_b0[i],vcount[2],is_hd[2],out);
+            for(k=0;k<3u;++k)cb[k]+=out[k];
+        }
+        for(i=0;i<nl0_c;++i){
+            double out[3];
+            decode_mdx_frame_vert(lf_ptr,lf_xf,custom_l0[i],vcount[1],is_hd[1],out);
+            for(k=0;k<3u;++k)cl[k]+=out[k];
+        }
+        for(k=0;k<3u;++k){
+            sh[k]=0.5*((cb[k]/(double)nb0_c-sb[k]/(double)nb0_s)+(cl[k]/(double)nl0_c-sl[k]/(double)nl0_s));
+            if(!finite_value(sh[k]))goto fail;
+            shifts[f*3u+k]=sh[k];
+        }
+        for(b=0;b<base_variant->bodies;++b){
+            rd_skin_pose *dst=owned->poses+(size_t)f*base_variant->bodies+b;
+            *dst=pf[b];
+            for(k=0;k<3u;++k)dst->position[k]+=sh[k];
+        }
+    }
+
+    /* Pass 4: auto-detect subobject -> limb body permutation on frame 0 (shifted to stock frame-0 space). */
+    for(slot_idx=1u;slot_idx<=2u;++slot_idx){
+        const rd_runtime_part *np=part_for(&owned->asset,slot_idx);
+        double cents[6][3];
+        int present[6]={0,0,0,0,0,0};
+        unsigned int counts[6]={0,0,0,0,0,0};
+        unsigned int so;
+        memset(cents,0,sizeof cents);
+        for(i=0;i<np->vertices;++i){
+            uint32_t gv=np->first_vertex+i;
+            uint32_t mask=owned->vertex_objects[gv];
+            for(so=1u;so<=6u;++so){
+                if(mask&(1u<<so)){
+                    for(k=0;k<3u;++k)cents[so-1u][k]+=custom_v0[gv][k]-shifts[k];
+                    ++counts[so-1u];
+                }
+            }
+        }
+        for(so=0;so<6u;++so){
+            if(counts[so]>0u){
+                for(k=0;k<3u;++k)cents[so][k]/=(double)counts[so];
+                present[so]=1;
+            }
+        }
+        if(slot_idx==2u){
+            if(!assign_limb_subobjects(cents,present,poses0,3u,arm_so))goto fail;
+        }else{
+            if(!assign_limb_subobjects(cents,present,poses0,9u,leg_so))goto fail;
+        }
+    }
+
+    for(i=0;i<8u;++i){body_so_to_body[i]=1u;legs_so_to_body[i]=0u;}
+    for(i=0;i<6u;++i){
+        body_so_to_body[arm_so[i]]=3u+i;
+        legs_so_to_body[leg_so[i]]=9u+i;
+    }
+
+    owned->damage_regions[0].slot=1u;owned->damage_regions[0].subobject=0u;
+    owned->damage_regions[1].slot=2u;owned->damage_regions[1].subobject=0u;
+    owned->damage_regions[2].slot=0u;owned->damage_regions[2].subobject=0u;
+    for(i=0;i<6u;++i){
+        owned->damage_regions[3u+i].slot=2u;owned->damage_regions[3u+i].subobject=arm_so[i];
+        owned->damage_regions[9u+i].slot=1u;owned->damage_regions[9u+i].subobject=leg_so[i];
+    }
+
+    owned->regions[0].slot=0u;owned->regions[0].hidden_objects=1u;owned->regions[0].body_mask=UINT32_C(1)<<2;
+    owned->regions[1].slot=2u;
+    owned->regions[1].hidden_objects=(1u<<arm_so[0])|(1u<<arm_so[1])|(1u<<arm_so[2]);
+    owned->regions[1].body_mask=(UINT32_C(1)<<3)|(UINT32_C(1)<<4)|(UINT32_C(1)<<5);
+    owned->regions[2].slot=2u;
+    owned->regions[2].hidden_objects=(1u<<arm_so[3])|(1u<<arm_so[4])|(1u<<arm_so[5]);
+    owned->regions[2].body_mask=(UINT32_C(1)<<6)|(UINT32_C(1)<<7)|(UINT32_C(1)<<8);
+    owned->regions[3].slot=1u;
+    owned->regions[3].hidden_objects=(1u<<leg_so[0])|(1u<<leg_so[1])|(1u<<leg_so[2]);
+    owned->regions[3].body_mask=(UINT32_C(1)<<9)|(UINT32_C(1)<<10)|(UINT32_C(1)<<11);
+    owned->regions[4].slot=1u;
+    owned->regions[4].hidden_objects=(1u<<leg_so[3])|(1u<<leg_so[4])|(1u<<leg_so[5]);
+    owned->regions[4].body_mask=(UINT32_C(1)<<12)|(UINT32_C(1)<<13)|(UINT32_C(1)<<14);
+
+    /* Pass 5: transfer smooth calibrated stock multi-bone weights on frame 0. */
+    for(pi=0;pi<3u;++pi){
+        const rd_runtime_part *np=&owned->asset.parts[pi];
+        const rd_runtime_part *sp=part_for(base_variant,np->slot);
+        if(!sp)goto fail;
+        for(i=0;i<np->vertices;++i){
+            uint32_t gv=np->first_vertex+i;
+            double p0[3];
+            double best_d2=DBL_MAX;
+            uint32_t best_u=sp->first_vertex;
+            double *dst_w=owned->weights+(size_t)gv*base_variant->bodies;
+            double sum=0.0;
+            for(k=0;k<3u;++k)p0[k]=custom_v0[gv][k]-shifts[k];
+            for(j=0;j<sp->vertices;++j){
+                uint32_t su=sp->first_vertex+j;
+                double dx=p0[0]-(double)stock_rest_vertices[su][0];
+                double dy=p0[1]-(double)stock_rest_vertices[su][1];
+                double dz=p0[2]-(double)stock_rest_vertices[su][2];
+                double d2=dx*dx+dy*dy+dz*dz;
+                if(d2<best_d2){best_d2=d2;best_u=su;}
+            }
+            if(best_d2<=16.0){
+                for(b=0;b<base_variant->bodies;++b){
+                    dst_w[b]=base_variant->weights[(size_t)best_u*base_variant->bodies+b];
+                    sum+=dst_w[b];
+                }
+            }
+            if(sum<=1e-6){
+                uint32_t mask=owned->vertex_objects[gv];
+                unsigned int fallback_b=(np->slot==0u)?2u:((np->slot==2u)?1u:0u);
+                unsigned int so;
+                for(so=1u;so<=6u;++so){
+                    if(mask&(1u<<so)){
+                        fallback_b=(np->slot==2u)?body_so_to_body[so]:legs_so_to_body[so];
+                        break;
+                    }
+                }
+                for(b=0;b<base_variant->bodies;++b)dst_w[b]=0.0;
+                dst_w[fallback_b]=1.0;
+            }else{
+                for(b=0;b<base_variant->bodies;++b)dst_w[b]/=sum;
+            }
+        }
+    }
+
+    if(!valid_asset(&owned->asset))goto fail;
+    owned->next=r->owned_assets;
+    r->owned_assets=owned;
+    r->assets[asset_slot].asset=&owned->asset;
+    free(custom_v0);free(shifts);
+    return 2;
+
+fail:
+    free(custom_v0);free(shifts);
+    free_owned_asset(owned);
+    return 0;
+}
 static int prepare_initial(rd_runtime *r,rd_runtime_actor *a,const rd_runtime_clip *clip,
     const rd_scene_binding *binding,const rd_death_event *event,const rd_runtime_sample *sample,int early)
 {
@@ -1693,6 +2175,7 @@ static int rebuild(rd_runtime *r,rd_runtime_actor *a)
         float old_frame[6],next_frame[6];
         if(!(a->parts&(1u<<p->slot)))continue;
         if(p->slot==0&&a->alt_head){
+            int alt_hd=mdx_is_hd_frame(a->alt_head_frame_size,a->alt_head_vertices);
             if(!compute_alt_head_weights(a))return 0;
             if(!raw){
                 for(j=0;j<a->alt_head_vertices;++j){
@@ -1704,19 +2187,21 @@ static int rebuild(rd_runtime *r,rd_runtime_actor *a)
                 }
                 continue;
             }
-            old=raw+a->alt_head_frames_offset+old_index*a->alt_head_frame_size;
-            next=raw+a->alt_head_frames_offset+next_index*a->alt_head_frame_size;
+            old=raw+a->alt_head_frames_offset+(size_t)old_index*a->alt_head_frame_size;
+            next=raw+a->alt_head_frames_offset+(size_t)next_index*a->alt_head_frame_size;
             memcpy(old_frame,old,sizeof old_frame);memcpy(next_frame,next,sizeof next_frame);
-            for(j=0;j<a->alt_head_vertices;++j,old+=4,next+=4){
+            for(j=0;j<a->alt_head_vertices;++j){
                 const double *vertex=a->alt_head_bind[j];
-                unsigned int old_normal=old[43],next_normal=next[43];
+                unsigned int old_normal=old[40u+j*4u+3u],next_normal=next[40u+j*4u+3u];
                 double local[3],world[3],animated_vertex[3],normal[3];
                 if(old_normal>=162||next_normal>=162)return 0;
                 for(k=0;k<3;++k)local[k]=(float)((1-f)*authored_normals[old_normal][k]+f*authored_normals[next_normal][k]);
                 if(!rd_prepared_model_dir_world(&pt,local,normal))return 0;
                 if(tracking){
-                    for(k=0;k<3;++k)local[k]=(1-f)*(old[40+k]*old_frame[k]+old_frame[3+k])+
-                        f*(next[40+k]*next_frame[k]+next_frame[3+k]);
+                    double vo[3],vn[3];
+                    decode_mdx_frame_vert(old,old_frame,j,a->alt_head_vertices,alt_hd,vo);
+                    decode_mdx_frame_vert(next,next_frame,j,a->alt_head_vertices,alt_hd,vn);
+                    for(k=0;k<3;++k)local[k]=(1-f)*vo[k]+f*vn[k];
                     if(!rd_prepared_model_to_world(&pt,local,world))return 0;
                     for(k=0;k<3;++k)animated_vertex[k]=world[k]*scale;
                     vertex=animated_vertex;
@@ -1740,26 +2225,34 @@ static int rebuild(rd_runtime *r,rd_runtime_actor *a)
         /* Skin normals from the same MDX frames and interpolation as the
          * vertices. Rebuilding triangle normals changes authored shading
          * even when the simulated silhouette is identical to stock. */
-        old=raw+p->frames_offset+old_index*p->frame_size;
-        next=raw+p->frames_offset+next_index*p->frame_size;
-        memcpy(old_frame,old,sizeof old_frame);memcpy(next_frame,next,sizeof next_frame);
-        for(j=p->first_vertex;j<p->first_vertex+p->vertices;++j,old+=4,next+=4){
-            const double *vertex=a->bind_vertices[j];
-            unsigned int old_normal=old[43],next_normal=next[43];
-            double local[3],world[3],animated_vertex[3],normal[3];
-            if(old_normal>=162||next_normal>=162)return 0;
-            for(k=0;k<3;++k)local[k]=(float)((1-f)*authored_normals[old_normal][k]+f*authored_normals[next_normal][k]);
-            if(!rd_prepared_model_dir_world(&pt,local,normal))return 0;
-            if(tracking){
-                for(k=0;k<3;++k)local[k]=(1-f)*(old[40+k]*old_frame[k]+old_frame[3+k])+
-                    f*(next[40+k]*next_frame[k]+next_frame[3+k]);
-                if(!rd_prepared_model_to_world(&pt,local,world))return 0;
-                for(k=0;k<3;++k)animated_vertex[k]=world[k]*scale;
-                vertex=animated_vertex;
+        {
+            int part_hd=mdx_is_hd_frame(p->frame_size,p->vertices);
+            unsigned int vi;
+            old=raw+p->frames_offset+(size_t)old_index*p->frame_size;
+            next=raw+p->frames_offset+(size_t)next_index*p->frame_size;
+            memcpy(old_frame,old,sizeof old_frame);memcpy(next_frame,next,sizeof next_frame);
+            for(vi=0;vi<p->vertices;++vi){
+                const double *vertex;
+                unsigned int old_normal=old[40u+vi*4u+3u],next_normal=next[40u+vi*4u+3u];
+                double local[3],world[3],animated_vertex[3],normal[3];
+                j=p->first_vertex+vi;
+                vertex=a->bind_vertices[j];
+                if(old_normal>=162||next_normal>=162)return 0;
+                for(k=0;k<3;++k)local[k]=(float)((1-f)*authored_normals[old_normal][k]+f*authored_normals[next_normal][k]);
+                if(!rd_prepared_model_dir_world(&pt,local,normal))return 0;
+                if(tracking){
+                    double vo[3],vn[3];
+                    decode_mdx_frame_vert(old,old_frame,vi,p->vertices,part_hd,vo);
+                    decode_mdx_frame_vert(next,next_frame,vi,p->vertices,part_hd,vn);
+                    for(k=0;k<3;++k)local[k]=(1-f)*vo[k]+f*vn[k];
+                    if(!rd_prepared_model_to_world(&pt,local,world))return 0;
+                    for(k=0;k<3;++k)animated_vertex[k]=world[k]*scale;
+                    vertex=animated_vertex;
+                }
+                if(!rd_skin_vertex_prepared(vertex,normal,asset->weights+j*asset->bodies,asset->bodies,
+                    &sp,a->vertices[j],a->normals[j]))return 0;
+                for(k=0;k<3;++k)a->vertices[j][k]*=inv_scale;
             }
-            if(!rd_skin_vertex_prepared(vertex,normal,asset->weights+j*asset->bodies,asset->bodies,
-                &sp,a->vertices[j],a->normals[j]))return 0;
-            for(k=0;k<3;++k)a->vertices[j][k]*=inv_scale;
         }
     }
     a->cache_scene=r->scene;return 1;
@@ -1855,7 +2348,7 @@ int rd_runtime_mesh_for_models(rd_runtime *r,const rd_scene_binding *binding,con
             a->body=rd_physics_add_actor_at_age(r->world,&rig,a->initial,&clip->track,early?0:capture_age(clip,sample));
             if(a->body){
                 rd_physics_actor_contact_owner(a->body,a);
-                if(count_lost_limbs(sample->invisible_objects)>=2u)
+                if(count_lost_limbs(a->asset,sample->invisible_objects)>=2u)
                     a->free_ragdoll=1;
                 double death_age=binding->motion.tick>=event->server_tick?
                     (binding->motion.tick-event->server_tick)*.1:0;

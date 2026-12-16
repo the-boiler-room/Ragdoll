@@ -18,6 +18,10 @@ MP_DATA_C = C:\Repos\kingpin_decomp-stevecarratt\build-opt\ragdoll-data\mp_playe
 !ENDIF
 !ENDIF
 
+!IFNDEF VIP_DATA_C
+VIP_DATA_C = build-opt\ragdoll-data\vip_runtime_data.c
+!ENDIF
+
 RD_INC = /I "$(ODE_ROOT)\x86-01\include" /I "$(ODE_ROOT)\source\include"
 RD_LIBS = "$(RAGDOLL_DATA_ROOT)\ragdoll_data.lib" "$(ODE_ROOT)\x86-01\ode_doubles.lib"
 RD_DEFS = /D ODE_LIB /D dIDEDOUBLE /D KP_RAGDOLL_RUNTIME=1 /D KP_RAGDOLL_HUMANOIDS=1 /D KP_RAGDOLL_AUTHORED_MOTION=1 /D KP_RAGDOLL_CANONICAL_CLIPS=1 /D KP_RAGDOLL_STOCK_VARIANTS=1 /D KP_RAGDOLL_STOCK_FULL_DEATHS=1 /D KP_RAGDOLL_VARIANTS=1 /D KP_RAGDOLL_SEATED_BUM=1 /D KP_RAGDOLL_WHORE=1 /D KP_RAGDOLL_WHORE_HEADS=1
@@ -51,15 +55,18 @@ dll: dirs $(OUT)\ragdoll.dll
 $(OBJ)\mp_player_runtime_data.obj: "$(MP_DATA_C)"
 	cl $(CFLAGS) /GL- /Isrc $(RD_DEFS) /Fo$@ /c "$(MP_DATA_C)"
 
-$(OUT)\ragdoll.dll: $(DLL_SRCS) $(OBJ)\mp_player_runtime_data.obj
+$(OBJ)\vip_runtime_data.obj: "$(VIP_DATA_C)"
+	cl $(CFLAGS) /GL- /Isrc $(RD_DEFS) /Fo$@ /c "$(VIP_DATA_C)"
+
+$(OUT)\ragdoll.dll: $(DLL_SRCS) $(OBJ)\mp_player_runtime_data.obj $(OBJ)\vip_runtime_data.obj
 	cl $(CFLAGS) $(RD_INC) $(RD_DEFS) /Fo$(OBJ)\ /c $(DLL_SRCS)
 	link /nologo /dll /LTCG /OPT:REF /OPT:ICF /DEBUG /INCREMENTAL:NO /RELEASE /DYNAMICBASE /NXCOMPAT /Brepro /machine:X86 /safeseh:no \
 		/pdb:$(OUT)\ragdoll.pdb /out:$@ $(OBJ)\*.obj $(LIBS)
 
 mptest: dirs $(OUT)\ragdoll_mp_test.exe
 
-$(OUT)\ragdoll_mp_test.exe: $(RMP_SRCS) "$(MP_DATA_C)"
-	cl $(CFLAGS) /GL- $(RD_INC) $(RD_DEFS) /Fo$(OUT)\mptest\ /Fe$@ $(RMP_SRCS) "$(MP_DATA_C)" /link $(LIBS)
+$(OUT)\ragdoll_mp_test.exe: $(RMP_SRCS) "$(MP_DATA_C)" "$(VIP_DATA_C)"
+	cl $(CFLAGS) /GL- $(RD_INC) $(RD_DEFS) /Fo$(OUT)\mptest\ /Fe$@ $(RMP_SRCS) "$(MP_DATA_C)" "$(VIP_DATA_C)" /link $(LIBS)
 
 plugintest: dirs $(OUT)\ragdoll_plugin_test.exe
 

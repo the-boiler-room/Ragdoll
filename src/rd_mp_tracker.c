@@ -167,6 +167,76 @@ static void group_to_part_mask(int group, uint32_t *out_part, uint32_t *out_mask
     }
 }
 
+static int capsule_to_group(const rd_corpse_capsule *c)
+{
+    if (!c)
+        return -1;
+    if (c->body == 2u)
+        return 0; /* head */
+    if (c->body >= 3u && c->body <= 5u)
+        return 1; /* left arm */
+    if (c->body >= 6u && c->body <= 8u)
+        return 2; /* right arm */
+    if (c->body >= 9u && c->body <= 11u)
+        return 3; /* left leg */
+    if (c->body >= 12u && c->body <= 14u)
+        return 4; /* right leg */
+    if (c->body == 1u)
+        return -1; /* chest */
+    return part_subobj_to_group(c->part, c->subobject);
+}
+
+static void geom_group_to_part_mask(const rd_corpse_geometry *geom, int group,
+    uint32_t *out_part, uint32_t *out_mask)
+{
+    uint32_t part = 0u, mask = 0u, i;
+    int found = 0;
+
+    if (geom) {
+        for (i = 0u; i < geom->count; ++i) {
+            const rd_corpse_capsule *c = geom->capsules + i;
+            if (capsule_to_group(c) != group)
+                continue;
+            if (!found) {
+                part = c->part;
+                found = 1;
+            }
+            if (c->subobject < 8u)
+                mask |= (1u << c->subobject);
+        }
+    }
+    if (group == 0) {
+        /* Refuse head decapitation when non-head bodies share part 0 subobject 0
+         * (e.g., Hypov8/G-Man VIP packs both hands inside head.mdx subobject 0). */
+        if (geom) {
+            for (i = 0u; i < geom->count; ++i) {
+                const rd_corpse_capsule *c = geom->capsules + i;
+                if (c->body != 2u && c->part == 0u && c->subobject == 0u) {
+                    *out_part = 0u;
+                    *out_mask = 0u;
+                    return;
+                }
+            }
+        }
+        *out_part = 0u;
+        *out_mask = mask | (1u << 0) | (1u << 1);
+        return;
+    }
+    if (found) {
+        /* Limb groups 1..4 must never hide subobject 0 (root torso/legs whole-mesh). */
+        mask &= ~1u;
+        if (mask != 0u) {
+            *out_part = part;
+            *out_mask = mask;
+            return;
+        }
+        *out_part = 0u;
+        *out_mask = 0u;
+        return;
+    }
+    group_to_part_mask(group, out_part, out_mask);
+}
+
 static double blast_ellipsoid_point(const double point[3], double horizontal, double vertical, double closest[3])
 {
     double scale[3], s2[3], p = 0.0, d = 0.0, x[3], a, b, t;
@@ -337,10 +407,12 @@ int rd_mp_compute_blast_dismember(
         const rd_corpse_capsule *c = geom->capsules + i;
         float closest[3], distance;
         uint32_t part = 0u, mask = 0u;
-        group = part_subobj_to_group(c->part, c->subobject);
+        group = capsule_to_group(c);
         if (group < 0)
             continue;
-        group_to_part_mask(group, &part, &mask);
+        geom_group_to_part_mask(geom, group, &part, &mask);
+        if (mask == 0u)
+            continue;
         if (current_invisible && (current_invisible[part] & mask) == mask)
             continue;
         if (blast_capsule_ellipsoid(c, source, horizontal, vertical, closest, &distance) && distance < best[group]) {
@@ -369,7 +441,9 @@ int rd_mp_compute_blast_dismember(
     for (group = 0; group < 5; ++group) {
         if (selected[group] < geom->count) {
             uint32_t part = 0u, mask = 0u;
-            group_to_part_mask(group, &part, &mask);
+            geom_group_to_part_mask(geom, group, &part, &mask);
+            if (mask == 0u)
+                continue;
             if (out_invisible)
                 out_invisible[part] |= mask;
             removed_mask |= (1 << group);
@@ -403,13 +477,13 @@ static int find_death_clip_for_asset(const rd_runtime_asset *asset, int frame, c
 
 static const rd_runtime_asset *find_asset_any_rig(const rd_runtime *r, const char *const names[3], uint32_t *out_rig)
 {
-    static const uint32_t rigs[3] = { RD_RIG_THUG, RD_RIG_RUNT, RD_RIG_FEMALE };
+    static const uint32_t rigs[5] = { RD_RIG_THUG, RD_RIG_RUNT, RD_RIG_FEMALE, RD_RIG_VIP_STOCK, RD_RIG_VIP_GMAN };
     uint32_t i;
     if (out_rig)
         *out_rig = 0;
     if (!r || !names || !names[0] || !names[1] || !names[2])
         return NULL;
-    for (i = 0; i < 3; ++i) {
+    for (i = 0; i < 5; ++i) {
         const rd_runtime_asset *a = rd_runtime_find_model_tuple(r, NULL, rigs[i], names);
         if (a) {
             if (out_rig)
@@ -1353,7 +1427,7 @@ int rd_mp_observe_entity(
                             }
                             traced = rd_corpse_trace(&geom, rstart, rend, 2.5f, &cap_idx, &frac, nrm);
                             if (traced) {
-                                group = part_subobj_to_group(geom.capsules[cap_idx].part, geom.capsules[cap_idx].subobject);
+                                group = capsule_to_group(&geom.capsules[cap_idx]);
                             } else {
                                 float best_d2 = 16.0f * 16.0f;
                                 int best_group = -1;
@@ -1376,7 +1450,7 @@ int rd_mp_observe_entity(
                                          (best_rh->point[2]-closest[2])*(best_rh->point[2]-closest[2]);
                                     if (d2 < best_d2) {
                                         best_d2 = d2;
-                                        best_group = part_subobj_to_group(c->part, c->subobject);
+                                        best_group = capsule_to_group(c);
                                     }
                                 }
                                 group = best_group;
@@ -1398,7 +1472,7 @@ int rd_mp_observe_entity(
                                         rend[j] = rh->point[j] + pdir[j] * 32.0f;
                                     }
                                     if (rd_corpse_trace(&geom, rstart, rend, 2.5f, &cap_idx, &frac, nrm)) {
-                                        int pg = part_subobj_to_group(geom.capsules[cap_idx].part, geom.capsules[cap_idx].subobject);
+                                        int pg = capsule_to_group(&geom.capsules[cap_idx]);
                                         if (pg >= 0)
                                             group = pg;
                                     }
@@ -1415,11 +1489,13 @@ int rd_mp_observe_entity(
                                 }
                                 if (allow) {
                                     uint32_t part = 0u, mask = 0u;
-                                    group_to_part_mask(group, &part, &mask);
-                                    s->client_invisible[part] |= mask;
-                                    s->limb_damage[group] = 100.0f;
-                                    if (t->gib_fn)
-                                        t->gib_fn(t->gib_ctx, best_rh->point, best_rh->dir, 4);
+                                    geom_group_to_part_mask(&geom, group, &part, &mask);
+                                    if (mask != 0u) {
+                                        s->client_invisible[part] |= mask;
+                                        s->limb_damage[group] = 100.0f;
+                                        if (t->gib_fn)
+                                            t->gib_fn(t->gib_ctx, best_rh->point, best_rh->dir, 4);
+                                    }
                                 }
                             }
                         }
@@ -1923,7 +1999,7 @@ int rd_mp_bullet_dismember_geometry(
     if (!t || !r || !key || !geom || !hit_point || !io_client_invisible || !io_limb_damage || cap_idx >= geom->count)
         return 0;
     c = geom->capsules + cap_idx;
-    group = part_subobj_to_group(c->part, c->subobject);
+    group = capsule_to_group(c);
     if (group < 0 || group >= 5)
         return 0;
 
@@ -1945,8 +2021,8 @@ int rd_mp_bullet_dismember_geometry(
     if (io_limb_damage[group] < 30.0f)
         return 0;
 
-    group_to_part_mask(group, &part, &mask);
-    if ((io_client_invisible[part] & mask) == mask)
+    geom_group_to_part_mask(geom, group, &part, &mask);
+    if (mask == 0u || (io_client_invisible[part] & mask) == mask)
         return 0;
     io_client_invisible[part] |= mask;
     {

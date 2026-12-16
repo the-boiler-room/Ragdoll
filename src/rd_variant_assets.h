@@ -16,4 +16,9 @@ const struct rd_runtime_asset_s *rd_whore_candidate_asset(void);
 const struct rd_runtime_asset_s *rd_whore_bald_head_candidate_asset(void);
 const struct rd_runtime_asset_s *rd_whore_pony_head_candidate_asset(void);
 const rd_model_variant *rd_mp_player_variant_bank(uint32_t *count);
+/* Stock frame-0 vertex positions (in asset part order) for runtime adaptation of custom/HD MP player MDXs. */
+const float (*rd_mp_player_rest_vertices(const struct rd_runtime_asset_s *asset))[3];
+/* Crash mod VIP player models: stock Crash VIP (pak1.pak) and Hypov8/G-Man HD VIP (kpx_crash_hypov8.pak). */
+const struct rd_runtime_asset_s *rd_vip_stock_runtime_asset(void);
+const struct rd_runtime_asset_s *rd_vip_gman_runtime_asset(void);
 #endif

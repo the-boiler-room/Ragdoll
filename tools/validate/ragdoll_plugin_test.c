@@ -22,7 +22,7 @@ typedef struct {
     int modified;
 } mock_cvar_t;
 
-static mock_cvar_t g_cvars[256];
+static mock_cvar_t g_cvars[512];
 static int g_cvar_count = 0;
 
 static void check(int cond, const char *msg)
@@ -33,9 +33,16 @@ static void check(int cond, const char *msg)
     }
 }
 
+static int g_print_host_logs = 0;
+
 static void mock_printf(const char *fmt, ...)
 {
-    (void)fmt;
+    if (g_print_host_logs && fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(stderr, fmt, ap);
+        va_end(ap);
+    }
 }
 
 static void *mock_cvar_get(const char *name, const char *val, int flags)
@@ -51,7 +58,7 @@ static void *mock_cvar_get(const char *name, const char *val, int flags)
         if (strcmp(g_cvars[i].name, name) == 0)
             return &g_cvars[i];
     }
-    if (g_cvar_count >= 256)
+    if (g_cvar_count >= 512)
         return NULL;
     {
         mock_cvar_t *c = &g_cvars[g_cvar_count++];
@@ -89,8 +96,157 @@ static float mock_cvar_var_value(const char *name)
 static void mock_cmd_add(const char *name, void (*fn)(void)) { (void)name; (void)fn; g_cmd_count++; }
 static int mock_cmd_argc(void) { return 1; }
 static const char *mock_cmd_argv(int idx) { (void)idx; return ""; }
-static int mock_fs_load(const char *path, void **buf) { (void)path; if (buf) *buf = NULL; return -1; }
-static void mock_fs_free(void *buf) { (void)buf; }
+
+typedef enum {
+    MOCK_FS_NONE = 0,
+    MOCK_FS_SYNTH_HD = 1,
+    MOCK_FS_PAK = 2,
+    MOCK_FS_STOCK = 3
+} mock_fs_mode_t;
+
+typedef struct {
+    char name[128];
+    unsigned char *raw;
+    uint32_t bytes;
+} mock_fs_mem_t;
+
+static mock_fs_mode_t g_mock_fs_mode = MOCK_FS_NONE;
+static mock_fs_mem_t g_mock_fs_mem[4];
+static int g_mock_fs_mem_count = 0;
+static char g_mock_pak_path[512];
+static char g_mock_stock_dir[512];
+
+static int read_file_bytes(const char *path, unsigned char **out_buf, uint32_t *out_len)
+{
+    FILE *f;
+    long sz;
+    unsigned char *buf;
+    if (!path || !out_buf || !out_len)
+        return 0;
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    *out_buf = buf;
+    *out_len = (uint32_t)sz;
+    return 1;
+}
+
+static int read_pak_entry_bytes(const char *pak_path, const char *rel_name,
+    unsigned char **out_buf, uint32_t *out_len)
+{
+    FILE *f;
+    unsigned char phdr[12];
+    uint32_t dir_off = 0u, dir_len = 0u, count, i;
+    uint32_t entry_off = 0u, entry_len = 0u;
+    int found = 0;
+    unsigned char *buf;
+
+    if (!pak_path || !pak_path[0] || !rel_name || !out_buf || !out_len)
+        return 0;
+    f = fopen(pak_path, "rb");
+    if (!f)
+        return 0;
+    if (fread(phdr, 1, 12, f) != 12 || memcmp(phdr, "PACK", 4) != 0) {
+        fclose(f);
+        return 0;
+    }
+    memcpy(&dir_off, phdr + 4, 4);
+    memcpy(&dir_len, phdr + 8, 4);
+    count = dir_len / 64u;
+    if (fseek(f, (long)dir_off, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    for (i = 0u; i < count; ++i) {
+        unsigned char ent[64];
+        char ename[57];
+        if (fread(ent, 1, 64, f) != 64)
+            break;
+        memcpy(ename, ent, 56);
+        ename[56] = '\0';
+        if (_stricmp(ename, rel_name) == 0) {
+            memcpy(&entry_off, ent + 56, 4);
+            memcpy(&entry_len, ent + 60, 4);
+            found = 1;
+            break;
+        }
+    }
+    if (!found || entry_len == 0u || fseek(f, (long)entry_off, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    buf = (unsigned char *)malloc(entry_len);
+    if (!buf || fread(buf, 1, entry_len, f) != entry_len) {
+        free(buf);
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    *out_buf = buf;
+    *out_len = entry_len;
+    return 1;
+}
+
+static int mock_fs_load(const char *path, void **buf)
+{
+    unsigned char *raw = NULL;
+    uint32_t len = 0u;
+    int i;
+
+    if (buf)
+        *buf = NULL;
+    if (!path || !path[0] || g_mock_fs_mode == MOCK_FS_NONE)
+        return -1;
+    if (g_mock_fs_mode == MOCK_FS_SYNTH_HD) {
+        for (i = 0; i < g_mock_fs_mem_count; ++i) {
+            if (_stricmp(g_mock_fs_mem[i].name, path) == 0 && g_mock_fs_mem[i].raw && g_mock_fs_mem[i].bytes > 0u) {
+                raw = (unsigned char *)malloc(g_mock_fs_mem[i].bytes);
+                if (!raw)
+                    return -1;
+                memcpy(raw, g_mock_fs_mem[i].raw, g_mock_fs_mem[i].bytes);
+                if (buf)
+                    *buf = raw;
+                else
+                    free(raw);
+                return (int)g_mock_fs_mem[i].bytes;
+            }
+        }
+        return -1;
+    }
+    if (g_mock_fs_mode == MOCK_FS_PAK) {
+        if (read_pak_entry_bytes(g_mock_pak_path, path, &raw, &len)) {
+            if (buf)
+                *buf = raw;
+            else
+                free(raw);
+            return (int)len;
+        }
+    }
+    if ((g_mock_fs_mode == MOCK_FS_PAK || g_mock_fs_mode == MOCK_FS_STOCK) && g_mock_stock_dir[0]) {
+        char full[640];
+        snprintf(full, sizeof full, "%s\\%s", g_mock_stock_dir, path);
+        if (read_file_bytes(full, &raw, &len)) {
+            if (buf)
+                *buf = raw;
+            else
+                free(raw);
+            return (int)len;
+        }
+    }
+    return -1;
+}
+static void mock_fs_free(void *buf) { free(buf); }
 static const char *mock_fs_gamedir(void) { return "main"; }
 static int g_client_active = 0;
 static double g_now = 1.0;
@@ -283,11 +439,17 @@ static void mock_extract_pose(const void *ent, float o[3], float oo[3], float a[
 
 static void mock_ren_clear(void) {}
 
+static int g_mesh_override_count = 0;
+static int g_mesh_override_parts = 0;
+static int g_mesh_bad_verts = 0;
+static int g_mesh_bad_norms = 0;
+
 static int sample_mock_mdx(const mock_mdx_t *m, int frame, float points[][4])
 {
     const unsigned char *fp;
     const float *sc, *tr;
     const unsigned char *v;
+    const signed char *fracs = NULL;
     uint32_t i, j;
     if (!m || !m->raw || frame < 0 || (uint32_t)frame >= m->fcount || m->vcount > 2048u)
         return 0;
@@ -295,9 +457,18 @@ static int sample_mock_mdx(const mock_mdx_t *m, int frame, float points[][4])
     sc = (const float *)fp;
     tr = (const float *)(fp + 12);
     v = fp + 40;
+    if (m->frame_size == 40u + 7u * m->vcount)
+        fracs = (const signed char *)(fp + 40u + 4u * m->vcount);
     for (i = 0u; i < m->vcount; ++i) {
-        for (j = 0u; j < 3u; ++j)
-            points[i][j] = (float)((double)v[i * 4u + j] * sc[j] + tr[j]);
+        for (j = 0u; j < 3u; ++j) {
+            double p = (double)v[i * 4u + j];
+            if (fracs) {
+                p += (double)fracs[i * 3u + j] / 256.0;
+                if (p < 0.0) p = 0.0;
+                else if (p > 255.0) p = 255.0;
+            }
+            points[i][j] = (float)(p * (double)sc[j] + (double)tr[j]);
+        }
         points[i][3] = 1.0f;
     }
     return 1;
@@ -317,8 +488,25 @@ static int mock_ren_bind_frame(const rd_scene_frame *frame)
         e = (const mock_render_ent_t *)((const unsigned char *)frame->entities + (size_t)i * (size_t)frame->stride);
         part = (e->part_idx >= 0 && e->part_idx < 3) ? e->part_idx : 0;
         if (sample_mock_mdx(&g_mdx[part], e->frame, g_mesh_verts)) {
-            frame->services->Mesh(b, e, g_mdx[part].name, g_mdx[part].raw, g_mdx[part].bytes,
+            int ok = frame->services->Mesh(b, e, g_mdx[part].name, g_mdx[part].raw, g_mdx[part].bytes,
                 g_mdx[part].vcount, g_mesh_verts, g_mesh_norms);
+            if (ok) {
+                uint32_t vi, k;
+                g_mesh_override_count++;
+                g_mesh_override_parts |= (1 << part);
+                for (vi = 0u; vi < g_mdx[part].vcount; ++vi) {
+                    double n2 = 0.0;
+                    for (k = 0u; k < 3u; ++k) {
+                        if (!isfinite(g_mesh_verts[vi][k]) || fabsf(g_mesh_verts[vi][k]) > 10000.0f)
+                            g_mesh_bad_verts++;
+                        if (!isfinite(g_mesh_norms[vi][k]))
+                            g_mesh_bad_norms++;
+                        n2 += (double)g_mesh_norms[vi][k] * (double)g_mesh_norms[vi][k];
+                    }
+                    if (n2 < 0.01 || n2 > 1.25)
+                        g_mesh_bad_norms++;
+                }
+            }
         }
     }
     return 1;
@@ -379,6 +567,7 @@ static int load_test_mdx_set(void)
     }
     if (!base_dir)
         return 0;
+    snprintf(g_mock_stock_dir, sizeof g_mock_stock_dir, "%s", base_dir);
 
     for (i = 0; i < 3; ++i) {
         char path[540];
@@ -806,6 +995,550 @@ static void run_inline_brush_tests(const kpx_ragdoll_plugin_t *api)
     free_test_mdx_set();
 }
 
+static int parse_mock_mdx_buf(const char *rel_name, unsigned char *raw, uint32_t len, mock_mdx_t *out)
+{
+    int32_t hdr[23];
+    memset(out, 0, sizeof *out);
+    if (!rel_name || !raw || len < sizeof hdr)
+        return 0;
+    memcpy(hdr, raw, sizeof hdr);
+    if (hdr[0] != 0x58504449 || hdr[1] != 4 || (uint32_t)hdr[22] > len)
+        return 0;
+    snprintf(out->name, sizeof out->name, "%s", rel_name);
+    out->raw = raw;
+    out->bytes = (uint32_t)hdr[22];
+    out->frame_size = (uint32_t)hdr[4];
+    out->vcount = (uint32_t)hdr[6];
+    out->fcount = (uint32_t)hdr[9];
+    out->frames_off = (uint32_t)hdr[15];
+    return 1;
+}
+
+static int build_plugin_synth_hd_mdx(const mock_mdx_t *src, const char *override_name,
+    const float shift[3], const int perm[7], mock_mdx_t *out)
+{
+    int32_t hdr[23];
+    uint32_t old_fsize, new_fsize, vcount, fcount, fofs, old_fend, tail_len, delta, new_bytes;
+    unsigned char *buf;
+    uint32_t f, i, k;
+
+    memset(out, 0, sizeof *out);
+    if (!src || !src->raw || src->bytes < sizeof hdr)
+        return 0;
+    memcpy(hdr, src->raw, sizeof hdr);
+    vcount = (uint32_t)hdr[6];
+    fcount = (uint32_t)hdr[9];
+    old_fsize = (uint32_t)hdr[4];
+    fofs = (uint32_t)hdr[15];
+    if (old_fsize != 40u + 4u * vcount)
+        return 0;
+    new_fsize = 40u + 7u * vcount;
+    old_fend = fofs + fcount * old_fsize;
+    if (old_fend > src->bytes)
+        return 0;
+    tail_len = src->bytes - old_fend;
+    delta = fcount * 3u * vcount;
+    new_bytes = src->bytes + delta;
+
+    buf = (unsigned char *)calloc(1, new_bytes);
+    if (!buf)
+        return 0;
+    memcpy(buf, src->raw, fofs);
+    for (f = 0u; f < fcount; ++f) {
+        const unsigned char *sptr = src->raw + fofs + (size_t)f * old_fsize;
+        unsigned char *dptr = buf + fofs + (size_t)f * new_fsize;
+        float tr[3];
+        signed char *fracs;
+        memcpy(dptr, sptr, old_fsize);
+        memcpy(tr, dptr + 12, 12);
+        tr[0] += shift[0];
+        tr[1] += shift[1];
+        tr[2] += shift[2];
+        memcpy(dptr + 12, tr, 12);
+        fracs = (signed char *)(dptr + 40u + 4u * vcount);
+        for (i = 0u; i < vcount; ++i) {
+            signed char fv = (i & 1u) ? (signed char)24 : (signed char)-24;
+            for (k = 0u; k < 3u; ++k) {
+                unsigned char u8 = dptr[40u + i * 4u + k];
+                fracs[i * 3u + k] = (u8 > 0u && u8 < 255u) ? fv : (signed char)0;
+            }
+        }
+    }
+    memcpy(buf + fofs + (size_t)fcount * new_fsize, src->raw + old_fend, tail_len);
+
+    hdr[4] = (int32_t)new_fsize;
+    for (k = 13u; k <= 22u; ++k) {
+        if ((uint32_t)hdr[k] >= old_fend)
+            hdr[k] += (int32_t)delta;
+    }
+    hdr[22] = (int32_t)new_bytes;
+    memcpy(buf, hdr, sizeof hdr);
+
+    if (perm) {
+        uint32_t p = (uint32_t)hdr[16];
+        uint32_t end = p + (uint32_t)hdr[8] * 4u;
+        while (p + 4u <= end) {
+            int32_t cnt = 0, obj = 0;
+            uint32_t n;
+            memcpy(&cnt, buf + p, 4);
+            p += 4u;
+            if (cnt == 0)
+                break;
+            if (p + 4u > end)
+                break;
+            memcpy(&obj, buf + p, 4);
+            if (obj >= 1 && obj <= 6) {
+                int32_t mapped = perm[obj];
+                memcpy(buf + p, &mapped, 4);
+            }
+            p += 4u;
+            n = (uint32_t)(cnt < 0 ? -cnt : cnt);
+            p += n * 12u;
+        }
+    }
+
+    if (!parse_mock_mdx_buf(override_name ? override_name : src->name, buf, new_bytes, out)) {
+        free(buf);
+        return 0;
+    }
+    return 1;
+}
+
+static void run_plugin_model_case(const kpx_ragdoll_plugin_t *api, uint32_t ent_slot, int skin_idx,
+    const char *dir_slash, const char *head_rel, const char *legs_rel, const char *body_rel,
+    const float origin[3], const float blast_offset[3], int test_blast,
+    float out_birth_torso[3], uint32_t out_inv[3])
+{
+    const char *mnames[3];
+    uint32_t inv0[3] = {0u, 0u, 0u};
+    float angles[3] = {0.0f, 0.0f, 0.0f};
+    int step;
+
+    mnames[0] = head_rel;
+    mnames[1] = legs_rel;
+    mnames[2] = body_rel;
+
+    api->set_clientinfo_models(skin_idx, dir_slash, head_rel);
+
+    /* Alive tick */
+    g_now += 0.1;
+    g_sframe++;
+    api->scene_clear();
+    g_render_ent_count = 0;
+    api->begin_snapshot((uint32_t)g_sframe, g_now);
+    api->observe_entity(ent_slot, 1, 32, 255, skin_idx, 0, 0, origin, origin[2], angles, 0.0f, inv0, mnames);
+    bind_player_parts(api, ent_slot, origin, angles, 0);
+    api->end_snapshot();
+    api->before_render(g_now, g_render_ents, g_render_ent_count);
+
+    /* Death capture tick (frame 231) */
+    g_now += 0.1;
+    g_sframe++;
+    g_mesh_override_count = 0;
+    g_mesh_override_parts = 0;
+    g_mesh_bad_verts = 0;
+    g_mesh_bad_norms = 0;
+
+    api->scene_clear();
+    g_render_ent_count = 0;
+    api->begin_snapshot((uint32_t)g_sframe, g_now);
+    api->observe_entity(ent_slot, 1, 32, 255, skin_idx, 0, 231, origin, origin[2], angles, 0.0f, inv0, mnames);
+    api->flush_impacts();
+    bind_player_parts(api, ent_slot, origin, angles, 231);
+    api->end_snapshot();
+    api->before_render(g_now, g_render_ents, g_render_ent_count);
+
+    /* Simulate 0.4s and verify Mesh() overrides all 3 parts cleanly */
+    for (step = 1; step <= 24; ++step) {
+        int df = 231 + (step / 6);
+        g_now += (1.0 / 60.0);
+        if ((step % 6) == 0)
+            g_sframe++;
+        if (step == 3 && test_blast && blast_offset) {
+            float bpos[3], tpos[3];
+            if (api->actor_position(ent_slot, tpos)) {
+                bpos[0] = tpos[0] + blast_offset[0];
+                bpos[1] = tpos[1] + blast_offset[1];
+                bpos[2] = tpos[2] + blast_offset[2];
+                api->explosion(2, bpos, 32);
+            }
+        }
+        api->scene_clear();
+        g_render_ent_count = 0;
+        api->begin_snapshot((uint32_t)g_sframe, g_now);
+        api->observe_entity(ent_slot, 1, 32, 255, skin_idx, 0, df, origin, origin[2], angles, 0.0f, inv0, mnames);
+        bind_player_parts(api, ent_slot, origin, angles, df);
+        api->end_snapshot();
+        api->before_render(g_now, g_render_ents, g_render_ent_count);
+        if (step == 1 && out_birth_torso) {
+            out_birth_torso[0] = out_birth_torso[1] = out_birth_torso[2] = 0.0f;
+            check(api->actor_position(ent_slot, out_birth_torso) == 1,
+                "plugin actor_position succeeds on first rendered ragdoll frame");
+        }
+    }
+
+    if (out_inv) {
+        out_inv[0] = out_inv[1] = out_inv[2] = 0u;
+        api->get_invisible(ent_slot, out_inv);
+    }
+    if (g_mesh_override_count == 0 || g_mesh_override_parts != 7 || g_mesh_bad_verts != 0 || g_mesh_bad_norms != 0) {
+        fprintf(stderr, "DIAG [%s]: has_actor=%d ov_cnt=%d ov_parts=0x%x bad_v=%d bad_n=%d inv=[0x%x,0x%x,0x%x]\n",
+            head_rel, api->has_actor(ent_slot), g_mesh_override_count, g_mesh_override_parts,
+            g_mesh_bad_verts, g_mesh_bad_norms,
+            out_inv ? out_inv[0] : 0u, out_inv ? out_inv[1] : 0u, out_inv ? out_inv[2] : 0u);
+    }
+}
+
+static void run_fredz_and_hd_compat_tests(const kpx_ragdoll_plugin_t *api)
+{
+    static const int body_perm[7] = {0, 6, 5, 4, 1, 2, 3}; /* L=0x70, R=0x0e */
+    static const int legs_perm[7] = {0, 5, 3, 2, 6, 4, 1}; /* L=0x2c, R=0x52 */
+    static const float synth_shift[3] = {16.0f, 0.0f, 0.0f};
+    mock_mdx_t stock_thug[3], synth_thug[3], synth_head1;
+    float synth_torso[3] = {0.0f, 0.0f, 0.0f};
+    float fredz_thug_torso[3] = {0.0f, 0.0f, 0.0f};
+    float stock_torso[3] = {0.0f, 0.0f, 0.0f};
+    int ran_fredz_pak = 0;
+    uint32_t inv_out[3] = {0u, 0u, 0u};
+    const char *pak_env = getenv("KPX_TEST_FREDZ_PAK");
+    int i;
+
+    if (!load_test_mdx_set()) {
+        printf("ragdoll_plugin_test: skipping HD/FREDZ plugin tests (stock male_thug MDX not found)\n");
+        return;
+    }
+    for (i = 0; i < 3; ++i)
+        stock_thug[i] = g_mdx[i];
+    memset(g_mdx, 0, sizeof g_mdx);
+    g_mdx_loaded = 0;
+
+    /* 1. Always-on synthetic HD + repositioned + subobject-permuted male_thug & HD alt head */
+    check(build_plugin_synth_hd_mdx(&stock_thug[0], NULL, synth_shift, NULL, &synth_thug[0]) &&
+          build_plugin_synth_hd_mdx(&stock_thug[1], NULL, synth_shift, legs_perm, &synth_thug[1]) &&
+          build_plugin_synth_hd_mdx(&stock_thug[2], NULL, synth_shift, body_perm, &synth_thug[2]) &&
+          build_plugin_synth_hd_mdx(&stock_thug[0], "players/male_thug/head1.mdx", synth_shift, NULL, &synth_head1),
+          "built plugin synthetic HD/repositioned/permuted male_thug + alt head1");
+
+    memset(g_mock_fs_mem, 0, sizeof g_mock_fs_mem);
+    for (i = 0; i < 3; ++i) {
+        snprintf(g_mock_fs_mem[i].name, sizeof g_mock_fs_mem[i].name, "%s", synth_thug[i].name);
+        g_mock_fs_mem[i].raw = synth_thug[i].raw;
+        g_mock_fs_mem[i].bytes = synth_thug[i].bytes;
+    }
+    snprintf(g_mock_fs_mem[3].name, sizeof g_mock_fs_mem[3].name, "%s", synth_head1.name);
+    g_mock_fs_mem[3].raw = synth_head1.raw;
+    g_mock_fs_mem[3].bytes = synth_head1.bytes;
+    g_mock_fs_mem_count = 4;
+    g_mock_fs_mode = MOCK_FS_SYNTH_HD;
+
+    g_client_active = 1;
+    g_now = 40.0;
+    g_sframe = 400;
+    mock_cvar_set("cl_ragdoll", "1");
+    mock_cvar_set("cl_ragdoll_client_dismember", "1");
+    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->client_map("maps/synth_hd_test.bsp");
+
+    for (i = 0; i < 3; ++i)
+        g_mdx[i] = synth_thug[i];
+    g_mdx_loaded = 1;
+    {
+        float org[3] = {100.0f, 100.0f, 24.0f};
+        /* Blast directly below torso (at legs level) to trigger leg blast dismemberment */
+        float blast_off[3] = {0.0f, 6.0f, -24.0f};
+        run_plugin_model_case(api, 2u, 1, "players/male_thug/",
+            "players/male_thug/head.mdx", "players/male_thug/legs.mdx", "players/male_thug/body.mdx",
+            org, blast_off, 1, synth_torso, inv_out);
+        check(g_mesh_override_count > 0 && g_mesh_override_parts == 7 &&
+              g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+            "ragdoll.dll skins all 3 synthetic HD parts with valid finite verts & unit normals");
+        check((inv_out[1] & 0x2cu) == 0x2cu || (inv_out[1] & 0x52u) == 0x52u,
+            "ragdoll.dll blast dismember emits permuted synthetic leg mask (0x2c/0x52)");
+        check(inv_out[1] != 0x0eu && inv_out[1] != 0x70u,
+            "ragdoll.dll blast dismember does NOT emit hardcoded stock mask (0x0e/0x70) on permuted model");
+    }
+    /* Synthetic HD alt head (head1.mdx) */
+    g_mdx[0] = synth_head1;
+    {
+        float org[3] = {250.0f, 100.0f, 24.0f};
+        run_plugin_model_case(api, 3u, 2, "players/male_thug/",
+            "players/male_thug/head1.mdx", "players/male_thug/legs.mdx", "players/male_thug/body.mdx",
+            org, NULL, 0, NULL, NULL);
+        check(g_mesh_override_count > 0 && g_mesh_override_parts == 7 &&
+              g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+            "ragdoll.dll skins synthetic HD alt head1.mdx cleanly with valid verts & normals");
+    }
+
+    /* 2. Real FREDZ pak9.pak end-to-end through ragdoll.dll (when KPX_TEST_FREDZ_PAK is set) */
+    if (pak_env && pak_env[0]) {
+        static const struct {
+            const char *dir;
+            const char *dir_slash;
+            uint32_t leg_l;
+            uint32_t leg_r;
+            const char *alt_heads[2];
+        } fspecs[3] = {
+            {"male_thug",    "players/male_thug/",    0x2cu, 0x52u, {"head1.mdx", "head3.mdx"}},
+            {"male_runt",    "players/male_runt/",    0x54u, 0x2au, {NULL, NULL}},
+            {"female_chick", "players/female_chick/", 0x34u, 0x4au, {"head1.mdx", "head2.mdx"}}
+        };
+        int mi, hi;
+
+        ran_fredz_pak = 1;
+        snprintf(g_mock_pak_path, sizeof g_mock_pak_path, "%s", pak_env);
+        g_mock_fs_mode = MOCK_FS_PAK;
+        g_now = 60.0;
+        g_sframe = 600;
+        api->client_map("maps/fredz_pak9_test.bsp");
+
+        for (mi = 0; mi < 3; ++mi) {
+            char hpath[128], lpath[128], bpath[128];
+            unsigned char *r0 = NULL, *r1 = NULL, *r2 = NULL;
+            uint32_t l0 = 0u, l1 = 0u, l2 = 0u;
+            float org[3] = {100.0f, (float)mi * 200.0f, 24.0f};
+            float blast_off[3] = {0.0f, 6.0f, -24.0f};
+            float torso_out[3] = {0.0f, 0.0f, 0.0f};
+            uint32_t finv[3] = {0u, 0u, 0u};
+
+            snprintf(hpath, sizeof hpath, "players/%s/head.mdx", fspecs[mi].dir);
+            snprintf(lpath, sizeof lpath, "players/%s/legs.mdx", fspecs[mi].dir);
+            snprintf(bpath, sizeof bpath, "players/%s/body.mdx", fspecs[mi].dir);
+
+            check(read_pak_entry_bytes(g_mock_pak_path, hpath, &r0, &l0) &&
+                  read_pak_entry_bytes(g_mock_pak_path, lpath, &r1, &l1) &&
+                  read_pak_entry_bytes(g_mock_pak_path, bpath, &r2, &l2),
+                  "read real FREDZ pak9.pak parts for plugin test");
+            memset(g_mdx, 0, sizeof g_mdx);
+            check(parse_mock_mdx_buf(hpath, r0, l0, &g_mdx[0]) &&
+                  parse_mock_mdx_buf(lpath, r1, l1, &g_mdx[1]) &&
+                  parse_mock_mdx_buf(bpath, r2, l2, &g_mdx[2]),
+                  "parsed real FREDZ HD MDX headers in plugin test");
+            g_mdx_loaded = 1;
+
+            run_plugin_model_case(api, (uint32_t)(10 + mi), mi, fspecs[mi].dir_slash,
+                hpath, lpath, bpath, org, blast_off, 1, torso_out, finv);
+            check(g_mesh_override_count > 0 && g_mesh_override_parts == 7 &&
+                  g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+                "ragdoll.dll adapts and skins real FREDZ pak9.pak model cleanly");
+            check(((finv[1] & fspecs[mi].leg_l) == fspecs[mi].leg_l) ||
+                  ((finv[1] & fspecs[mi].leg_r) == fspecs[mi].leg_r),
+                "ragdoll.dll emits exact FREDZ permuted leg dismember mask on pak9.pak blast");
+            if (mi == 0)
+                memcpy(fredz_thug_torso, torso_out, sizeof fredz_thug_torso);
+
+            /* Test all real FREDZ alt heads for this rig */
+            for (hi = 0; hi < 2; ++hi) {
+                char ahpath[128];
+                unsigned char *ra = NULL;
+                uint32_t la = 0u;
+                mock_mdx_t orig_head = g_mdx[0];
+                float aorg[3] = {300.0f + (float)hi * 120.0f, (float)mi * 200.0f, 24.0f};
+                if (!fspecs[mi].alt_heads[hi])
+                    continue;
+                snprintf(ahpath, sizeof ahpath, "players/%s/%s", fspecs[mi].dir, fspecs[mi].alt_heads[hi]);
+                check(read_pak_entry_bytes(g_mock_pak_path, ahpath, &ra, &la) &&
+                      parse_mock_mdx_buf(ahpath, ra, la, &g_mdx[0]),
+                      "loaded real FREDZ alt head from pak9.pak for plugin test");
+                run_plugin_model_case(api, (uint32_t)(20 + mi * 2 + hi), 4 + mi * 2 + hi,
+                    fspecs[mi].dir_slash, ahpath, lpath, bpath, aorg, NULL, 0, NULL, NULL);
+                check(g_mesh_override_count > 0 && g_mesh_override_parts == 7 &&
+                      g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+                    "ragdoll.dll skins real FREDZ HD alt head cleanly with zero bad verts/normals");
+                free(g_mdx[0].raw);
+                g_mdx[0] = orig_head;
+            }
+
+            free(g_mdx[0].raw);
+            free(g_mdx[1].raw);
+            free(g_mdx[2].raw);
+            memset(g_mdx, 0, sizeof g_mdx);
+            g_mdx_loaded = 0;
+        }
+        printf("ragdoll_plugin_test: real FREDZ pak9.pak end-to-end checks passed (thug torso X=%.2f)\n",
+            fredz_thug_torso[0]);
+    }
+
+    /* 3. Reload-to-Stock Transition Hygiene: switching back to stock via client_map keeps stock 100% identical */
+    g_mock_fs_mode = MOCK_FS_STOCK;
+    g_now = 90.0;
+    g_sframe = 900;
+    api->client_map("maps/stock_reload_test.bsp");
+
+    for (i = 0; i < 3; ++i)
+        g_mdx[i] = stock_thug[i];
+    g_mdx_loaded = 1;
+    {
+        float org[3] = {100.0f, 100.0f, 24.0f};
+        float blast_off[3] = {0.0f, 6.0f, -24.0f};
+        inv_out[0] = inv_out[1] = inv_out[2] = 0u;
+        run_plugin_model_case(api, 2u, 1, "players/male_thug/",
+            "players/male_thug/head.mdx", "players/male_thug/legs.mdx", "players/male_thug/body.mdx",
+            org, blast_off, 1, stock_torso, inv_out);
+        check(g_mesh_override_count > 0 && g_mesh_override_parts == 7 &&
+              g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+            "stock reload after HD/FREDZ skins all 3 parts cleanly");
+        check(fabsf((synth_torso[0] - stock_torso[0]) - synth_shift[0]) < 2.5f,
+            "synthetic HD torso shift vs stock matches +16u reposition delta");
+        if (ran_fredz_pak) {
+            float dx = fredz_thug_torso[0] - stock_torso[0];
+            check(dx > 12.0f && dx < 19.0f,
+                "real FREDZ male_thug frame-231 torso shift vs stock matches repositioned +15.5u delta");
+            printf("ragdoll_plugin_test: FREDZ vs stock thug torso X: fredz=%.2f stock=%.2f delta=%+.2fu\n",
+                fredz_thug_torso[0], stock_torso[0], dx);
+        }
+        check((inv_out[1] & 0x0eu) == 0x0eu || (inv_out[1] & 0x70u) == 0x70u,
+            "stock reload restores exact stock leg dismember mask (0x0e/0x70)");
+    }
+
+    printf("ragdoll_plugin_test: HD/FREDZ compatibility + stock reload checks passed\n");
+
+    api->detach_renderer();
+    g_client_active = 0;
+    g_mock_fs_mode = MOCK_FS_NONE;
+    g_mock_fs_mem_count = 0;
+    memset(g_mdx, 0, sizeof g_mdx);
+    g_mdx_loaded = 0;
+    free(synth_head1.raw);
+    for (i = 0; i < 3; ++i) {
+        free(synth_thug[i].raw);
+        free(stock_thug[i].raw);
+    }
+}
+
+static const char *find_plugin_optional_pak(const char *env_name, const char *const candidates[], int count, const char *required_entry)
+{
+    const char *env = env_name ? getenv(env_name) : NULL;
+    unsigned char *buf = NULL;
+    uint32_t len = 0u;
+    int i;
+    if (env && env[0]) {
+        if (!required_entry) {
+            FILE *f = fopen(env, "rb");
+            if (f) {
+                fclose(f);
+                return env;
+            }
+        } else if (read_pak_entry_bytes(env, required_entry, &buf, &len)) {
+            free(buf);
+            return env;
+        }
+    }
+    for (i = 0; i < count; ++i) {
+        if (!candidates[i])
+            continue;
+        if (!required_entry) {
+            FILE *f = fopen(candidates[i], "rb");
+            if (f) {
+                fclose(f);
+                return candidates[i];
+            }
+        } else if (read_pak_entry_bytes(candidates[i], required_entry, &buf, &len)) {
+            free(buf);
+            return candidates[i];
+        }
+    }
+    return NULL;
+}
+
+static void run_crash_vip_plugin_tests(const kpx_ragdoll_plugin_t *api)
+{
+    static const char *const stock_cands[2] = {
+        "C:\\Games\\kingpin2\\crash\\pak1.pak",
+        "..\\..\\..\\Games\\kingpin2\\crash\\pak1.pak"
+    };
+    static const char *const gman_cands[6] = {
+        "C:\\Games\\kingpin2\\kpx_crash_gman.pak",
+        "C:\\Repos\\kpx\\dist\\KPX-test-win\\kpx_crash_gman.pak",
+        "C:\\Repos\\kpx\\dist\\KPX\\kpx_crash_gman.pak",
+        "C:\\Games\\kingpin2\\kpx_crash_hypov8.pak",
+        "C:\\Repos\\kpx\\dist\\KPX-test-win\\kpx_crash_hypov8.pak",
+        "C:\\Repos\\kpx\\dist\\KPX\\kpx_crash_hypov8.pak"
+    };
+    const char *stock_pak = find_plugin_optional_pak("KPX_TEST_VIP_STOCK_PAK", stock_cands, 2, "players/male_vip/body.mdx");
+    const char *gman_pak = find_plugin_optional_pak("KPX_TEST_VIP_GMAN_PAK", gman_cands, 6, "players/male_vip/body.mdx");
+    const char *paks[2];
+    const char *labels[2] = {"stock Crash VIP", "Hypov8/G-Man HD VIP"};
+    uint32_t expected_body_verts[2] = {128u, 241u};
+    int vi;
+
+    paks[0] = stock_pak;
+    paks[1] = gman_pak;
+
+    /* Verify all 10 VIP fade/impulse cvars registered cleanly without hitting cvar cap */
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_vip_death1") - 0.2f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_vip_death1 = 0.2");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_vip_crouch") - 0.1f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_vip_crouch = 0.1");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_vip_gman_death1") - 0.25f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_vip_gman_death1 = 0.25");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_vip_gman_death3") - 0.3f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_vip_gman_death3 = 0.3");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_vip_gman_crouch") - 0.35f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_vip_gman_crouch = 0.35");
+
+    g_client_active = 1;
+    mock_cvar_set("cl_ragdoll", "1");
+    mock_cvar_set("cl_ragdoll_client_dismember", "1");
+    api->attach_renderer((void *)GetModuleHandleA(NULL));
+
+    for (vi = 0; vi < 2; ++vi) {
+        unsigned char *r0 = NULL, *r1 = NULL, *r2 = NULL;
+        uint32_t l0 = 0u, l1 = 0u, l2 = 0u;
+        float org[3] = {100.0f, 100.0f, 24.0f};
+        float blast_off[3] = {0.0f, 0.0f, 0.0f};
+        float torso_out[3] = {0.0f, 0.0f, 0.0f};
+        uint32_t inv_out[3] = {0u, 0u, 0u};
+
+        if (!paks[vi]) {
+            printf("ragdoll_plugin_test: skipping %s (pak not present)\n", labels[vi]);
+            continue;
+        }
+        snprintf(g_mock_pak_path, sizeof g_mock_pak_path, "%s", paks[vi]);
+        g_mock_fs_mode = MOCK_FS_PAK;
+        g_now = 120.0 + vi * 30.0;
+        g_sframe = 1200 + vi * 300;
+        api->client_map(vi == 0 ? "maps/crash_vip_stock_test.bsp" : "maps/crash_vip_gman_test.bsp");
+
+        check(read_pak_entry_bytes(g_mock_pak_path, "players/male_vip/head.mdx", &r0, &l0) &&
+              read_pak_entry_bytes(g_mock_pak_path, "players/male_vip/legs.mdx", &r1, &l1) &&
+              read_pak_entry_bytes(g_mock_pak_path, "players/male_vip/body.mdx", &r2, &l2),
+              "read Crash VIP parts from PAK in plugin test");
+        memset(g_mdx, 0, sizeof g_mdx);
+        check(parse_mock_mdx_buf("players/male_vip/head.mdx", r0, l0, &g_mdx[0]) &&
+              parse_mock_mdx_buf("players/male_vip/legs.mdx", r1, l1, &g_mdx[1]) &&
+              parse_mock_mdx_buf("players/male_vip/body.mdx", r2, l2, &g_mdx[2]),
+              "parsed Crash VIP MDX headers in plugin test");
+        check(g_mdx[2].vcount == expected_body_verts[vi], "Crash VIP body vertex count matches variant");
+        g_mdx_loaded = 1;
+
+        run_plugin_model_case(api, (uint32_t)(30 + vi), 12 + vi, "players/male_vip/",
+            "players/male_vip/head.mdx", "players/male_vip/legs.mdx", "players/male_vip/body.mdx",
+            org, blast_off, 1, torso_out, inv_out);
+        check(g_mesh_override_count > 0 && g_mesh_override_parts == 7 &&
+              g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+            "ragdoll.dll auto-selects and skins all 3 Crash VIP parts cleanly");
+        if (vi == 0) {
+            check(inv_out[1] == 0u && inv_out[2] == 0u,
+                "ragdoll.dll Stock VIP blast never hides legs.mdx or body.mdx");
+        } else {
+            check(inv_out[0] == 0u && inv_out[1] == 0u && inv_out[2] == 0u,
+                "ragdoll.dll Hypov8/G-Man VIP blast hides zero parts (hands/suit/backpack safe)");
+        }
+
+        free(g_mdx[0].raw);
+        free(g_mdx[1].raw);
+        free(g_mdx[2].raw);
+        memset(g_mdx, 0, sizeof g_mdx);
+        g_mdx_loaded = 0;
+        printf("ragdoll_plugin_test: %s end-to-end checks passed (torso=(%.1f,%.1f,%.1f))\n",
+            labels[vi], torso_out[0], torso_out[1], torso_out[2]);
+    }
+
+    api->detach_renderer();
+    g_client_active = 0;
+    g_mock_fs_mode = MOCK_FS_NONE;
+}
+
 int main(int argc, char **argv)
 {
     const char *dll_path = (argc > 1 && argv[1][0]) ? argv[1] : "build-opt\\ragdoll.dll";
@@ -893,6 +1626,8 @@ int main(int argc, char **argv)
         check(api->has_actor(1u) == 0, "has_actor returns 0 before any entity");
         run_spectator_camera_tests(api);
         run_inline_brush_tests(api);
+        run_fredz_and_hd_compat_tests(api);
+        run_crash_vip_plugin_tests(api);
         api->disconnect();
         api->shutdown();
     }

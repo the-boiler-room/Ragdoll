@@ -270,6 +270,11 @@ def emit_c_source(ragdoll_root: Path, game_main: Path, out_dir: Path, fitted):
 
         lines.append(f"static const rd_runtime_clip {name}_clips[{len(CLIPS)}]={{" + ",".join(inits) + "};")
         lines.append(f"static const uint32_t {name}_normal_groups[]={{" + ",".join(map(str, groups)) + "};")
+        rest_verts = np.concatenate([m.frame(0)["vertices"] for m in player_models], axis=0)
+        lines.append(f"static const float {name}_rest_vertices[{len(rest_verts)}][3]={{")
+        for rv in rest_verts:
+            lines.append("{" + ",".join(format(float(c), ".9g") + "f" for c in rv) + "},")
+        lines.append("};")
         lines.extend([
             f"static const rd_runtime_asset *{name}_asset(void){{",
             "static rd_runtime_asset asset;static int initialized;if(!initialized){",
@@ -308,6 +313,10 @@ def emit_c_source(ragdoll_root: Path, game_main: Path, out_dir: Path, fitted):
     for idx, (name, spec, _, _) in enumerate(fitted):
         lines.append(f"bank[{idx}].rig={spec['rig_macro']};bank[{idx}].asset={name}_asset();")
     lines.append(f"if(count)*count={len(fitted)};return bank;}}")
+    lines.append("const float (*rd_mp_player_rest_vertices(const rd_runtime_asset *asset))[3]{")
+    for name, _spec, _, _ in fitted:
+        lines.append(f"if(asset=={name}_asset())return {name}_rest_vertices;")
+    lines.append("return NULL;}")
 
     out_c = out_dir / "mp_player_runtime_data.c"
     tmp_c = out_c.with_suffix(".c.tmp")

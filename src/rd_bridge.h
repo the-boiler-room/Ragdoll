@@ -16,6 +16,8 @@
 #define RD_RIG_THUG 1u
 #define RD_RIG_RUNT 2u
 #define RD_RIG_FEMALE 3u
+#define RD_RIG_VIP_STOCK 4u
+#define RD_RIG_VIP_GMAN 5u
 #define RD_CLIP_HUMAN_DEATH1 1u
 #define RD_CLIP_THUG_DEATH1 1u
 #define RD_CLIP_THUG_CROUCH 2u

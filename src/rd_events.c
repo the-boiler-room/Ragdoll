@@ -15,6 +15,7 @@ static int supported_clip(uint32_t rig,uint32_t clip)
 #undef RD_STOCK_RIG_shorty
 #endif
     if(rig==RD_RIG_THUG)return clip>=RD_CLIP_THUG_DEATH1&&clip<=RD_CLIP_THUG_DEATH5;
+    if(rig==RD_RIG_VIP_STOCK||rig==RD_RIG_VIP_GMAN)return clip>=1u&&clip<=5u;
 #ifdef KP_RAGDOLL_CANONICAL_CLIPS
 #define RD_CANONICAL_MOVE(rig_id,clip_id,selector,move) if(rig==rig_id&&clip==clip_id)return 1;
 #include "rd_canonical_moves.h"
