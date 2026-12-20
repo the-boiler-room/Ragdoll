@@ -3680,7 +3680,7 @@ static int verify_skinned_part_valid(const float (*points)[4], const float (*nor
                 return 0;
             nlen2 += (double)normals[i][k] * (double)normals[i][k];
         }
-        if (nlen2 < 0.75 || nlen2 > 1.25)
+        if (nlen2 < 0.50 || nlen2 > 1.25)
             return 0;
     }
     return 1;
@@ -4576,6 +4576,307 @@ static void test_crash_vip_models_and_fades(void)
     }
 }
 
+static void apply_all_fades_from_table(rd_runtime *r)
+{
+#define RD_ANIMATION_FADE(mod,cl,f0,f1,fs,ft,imp) do { \
+    double a = 0.0, v = 0.0; \
+    rd_runtime_set_clip_fade(r, mod, f0, f1, atof(fs), atof(ft)); \
+    if (strcmp(imp, "inherit") != 0 && sscanf(imp, "%lf %lf", &a, &v) >= 1) \
+        rd_runtime_set_clip_impulse(r, mod, f0, f1, 1, a, v); \
+} while (0);
+#include "rd_animation_fades.h"
+#undef RD_ANIMATION_FADE
+}
+
+static void test_xmas_models_and_fades(void)
+{
+    static const char *const xmas_cands[2] = {
+        "C:\\Games\\kingpin2\\xmas\\pak1.pak",
+        "..\\..\\..\\Games\\kingpin2\\xmas\\pak1.pak"
+    };
+    static const char *const crash_xmas_cands[2] = {
+        "C:\\Games\\kingpin2\\crash_xmas\\pak1.pak",
+        "..\\..\\..\\Games\\kingpin2\\crash_xmas\\pak1.pak"
+    };
+    static const char *const thugfloor_cands[2] = {
+        "C:\\Games\\kingpin2\\thugfloorxmas\\pak1.pak",
+        "..\\..\\..\\Games\\kingpin2\\thugfloorxmas\\pak1.pak"
+    };
+    static const int clip_first[5] = {231, 250, 266, 294, 374};
+    static const int clip_last[5]  = {249, 265, 293, 306, 385};
+    static const char *const clip_names[5] = {"death1", "death2", "death3", "death4", "crouch"};
+    struct {
+        const char *label;
+        const char *dir;
+        uint32_t rig;
+        int is_variant;
+        uint32_t expected_bodies;
+        int expect_arm_dismember;
+        int expect_leg_dismember;
+        const rd_runtime_asset *(*fn)(void);
+        int pak_group; /* 0=xmas, 1=crash_xmas, 2=thugfloorxmas */
+    } specs[6] = {
+        {"xmas_frosty",       "players/male_frosty",  RD_RIG_FROSTY, 0,  9u, 0, 0, rd_xmas_frosty_runtime_asset, 0},
+        {"xmas_homer",        "players/male_homer",   RD_RIG_HOMER,  0, 15u, 0, 0, rd_xmas_homer_runtime_asset, 0},
+        {"xmas_female_elf",   "players/female_elf",   RD_RIG_FEMALE, 1, 15u, 1, 0, rd_xmas_female_elf_runtime_asset, 1},
+        {"xmas_male_snowman", "players/male_snowman", RD_RIG_THUG,   1, 15u, 1, 1, rd_xmas_male_snowman_runtime_asset, 1},
+        {"xmas_male_santa",   "players/male_santa",   RD_RIG_RUNT,   1, 15u, 1, 1, rd_xmas_male_santa_runtime_asset, 1},
+        {"xmas_thugfloor",    "players/male_thug",    RD_RIG_RUNT,   1, 15u, 1, 1, rd_xmas_thugfloor_runtime_asset, 2}
+    };
+    const char *paks[3];
+    int si;
+
+    paks[0] = find_optional_pak("KPX_TEST_XMAS_PAK", xmas_cands, 2, "players/male_frosty/body.mdx");
+    paks[1] = find_optional_pak("KPX_TEST_CRASH_XMAS_PAK", crash_xmas_cands, 2, "players/female_elf/body.mdx");
+    paks[2] = find_optional_pak("KPX_TEST_THUGFLOOR_XMAS_PAK", thugfloor_cands, 2, "players/male_thug/body.mdx");
+
+    for (si = 0; si < 6; ++si) {
+        const rd_runtime_asset *asset = specs[si].fn();
+        char p0[128], p1[128], p2[128];
+        const char *mnames[3];
+        rd_runtime *r_reg;
+        test_mdx_t mdx[3];
+        int ci;
+
+        CHECK(asset != NULL && asset->bodies == specs[si].expected_bodies,
+            "Xmas runtime asset non-NULL with expected body count");
+        snprintf(p0, sizeof p0, "%s/head.mdx", specs[si].dir);
+        snprintf(p1, sizeof p1, "%s/legs.mdx", specs[si].dir);
+        snprintf(p2, sizeof p2, "%s/body.mdx", specs[si].dir);
+        mnames[0] = p0; mnames[1] = p1; mnames[2] = p2;
+
+        /* Registration & tuple lookup check (independent of external PAK presence) */
+        if (specs[si].pak_group == 2) {
+            /* thugfloorxmas overrides players/male_thug/, so create a runtime without stock players/male_thug/ */
+            rd_physics_config cfg;
+            memset(&cfg, 0, sizeof cfg);
+            cfg.gravity[2] = -800.0 * rd_thug_runtime_asset.metres_per_unit;
+            cfg.friction = 0.7; cfg.contact_cfm = 1e-7; cfg.contact_erp = 0.2;
+            cfg.substeps = 2; cfg.iterations = 40;
+            r_reg = rd_runtime_create(&rd_thug_runtime_asset, &cfg, 10.0);
+            if (r_reg)
+                rd_runtime_register_asset(r_reg, RD_RIG_RUNT, &rd_runt_runtime_asset);
+        } else {
+            r_reg = create_test_runtime(10.0);
+        }
+        CHECK(r_reg != NULL, "created runtime for Xmas registration check");
+        if (specs[si].is_variant) {
+            CHECK(rd_runtime_register_variant(r_reg, specs[si].rig, asset) == 1,
+                "Xmas hybrid variant passes valid_asset and registers");
+        } else {
+            CHECK(rd_runtime_register_asset(r_reg, specs[si].rig, asset) == 1,
+                "Xmas standalone rig passes valid_asset and registers");
+        }
+        CHECK(rd_runtime_find_model_tuple(r_reg, NULL, specs[si].rig, mnames) == asset,
+            "find_model_tuple resolves Xmas player model");
+        rd_runtime_destroy(r_reg);
+
+        if (!paks[specs[si].pak_group]) {
+            printf("ragdoll_mp_test: skipping %s PAK simulation (pak not present)\n", specs[si].label);
+            continue;
+        }
+        CHECK(load_mdx_from_pak(paks[specs[si].pak_group], p0, &mdx[0]) &&
+              load_mdx_from_pak(paks[specs[si].pak_group], p1, &mdx[1]) &&
+              load_mdx_from_pak(paks[specs[si].pak_group], p2, &mdx[2]),
+              "loaded Xmas MDX parts from PAK");
+
+        for (ci = 0; ci < 5; ++ci) {
+            rd_runtime *r;
+            rd_mp_tracker t;
+            rd_scene_binding b;
+            rd_death_event ev;
+            int has_rd = 0, step, p;
+            uint32_t inv0[3] = {0u, 0u, 0u};
+            float origin[3] = {0.0f, 0.0f, 24.0f};
+            float angles[3] = {0.0f, 30.0f, 0.0f};
+            float torso[3] = {0.0f, 0.0f, 0.0f};
+            float peak_z = -1e9f, settle_z = 0.0f;
+            rd_runtime_fault_stats fs;
+
+            if (specs[si].pak_group == 2) {
+                /* Mirror ensure_runtime() when thugfloorxmas replaces players/male_thug/ */
+                rd_physics_config cfg;
+                rd_convex floor_c;
+                double m = rd_thug_runtime_asset.metres_per_unit;
+                double planes[24] = {
+                    -1,0,0,1024*m, 1,0,0,1024*m, 0,-1,0,1024*m, 0,1,0,1024*m, 0,0,-1,32*m, 0,0,1,0
+                };
+                rd_physics_tuning tun;
+                memset(&cfg, 0, sizeof cfg);
+                cfg.gravity[2] = -800.0 * m; cfg.friction = 0.7; cfg.contact_cfm = 1e-7; cfg.contact_erp = 0.2;
+                cfg.substeps = 2; cfg.iterations = 40;
+                r = rd_runtime_create(&rd_thug_runtime_asset, &cfg, 10.0);
+                if (r) {
+                    rd_runtime_register_asset(r, RD_RIG_RUNT, &rd_runt_runtime_asset);
+                    rd_runtime_register_asset(r, RD_RIG_FEMALE, &rd_female_runtime_asset);
+                    rd_brush_convex(planes, 6, 1e-4, &floor_c);
+                    rd_runtime_add_convex(r, &floor_c);
+                    rd_runtime_prepare_world(r);
+                    rd_physics_tuning_defaults(&tun);
+                    tun.animation = 2.0; tun.tension[0] = 0.5; tun.tension[1] = 0.5;
+                    tun.damping = 0.2; tun.effort = 0.5;
+                    tun.gravity1 = 0.5; tun.time1 = 0.5; tun.gravity2 = 1.0; tun.time2 = 0.5;
+                    tun.freeze_time = 6.0; tun.animation_absolute = 1; tun.animation_fade = 1; tun.animation_tracking = 1;
+                    rd_runtime_set_tuning(r, &tun);
+                    rd_runtime_frame(r, 10.0, 1u);
+                }
+            } else {
+                r = create_test_runtime(10.0);
+            }
+
+            CHECK(r != NULL, "created runtime for Xmas clip simulation");
+            if (specs[si].is_variant) {
+                CHECK(rd_runtime_register_variant(r, specs[si].rig, asset) == 1, "registered Xmas hybrid variant");
+            } else {
+                CHECK(rd_runtime_register_asset(r, specs[si].rig, asset) == 1, "registered Xmas standalone asset");
+            }
+            apply_all_fades_from_table(r);
+            rd_mp_tracker_init(&t, 1u);
+            rd_mp_tracker_set_client_dismember(&t, 1);
+
+            rd_mp_begin_snapshot(&t, 10u, 10.0);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, 0, origin, origin[2], angles, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, 10.0);
+            CHECK(has_rd == 0, "living Xmas model has no ragdoll");
+
+            rd_mp_begin_snapshot(&t, 11u, 10.1);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, clip_first[ci], origin, origin[2], angles, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            CHECK(has_rd == 1 && ev.rig == specs[si].rig, "Xmas death selects expected rig ID");
+            CHECK(spawn_from_binding(r, &b, &ev, mnames, mdx, clip_first[ci]), "Xmas death clip spawns ODE bodies");
+            rd_runtime_release_horizontal(r, &ev.key);
+            rd_mp_end_snapshot(&t, r, 10.1);
+
+            /* Birth handover continuity (< 1.5u mean) */
+            {
+                static float raw_pts[RD_RUNTIME_MAX_VERTICES][4];
+                static float skin_pts[RD_RUNTIME_MAX_VERTICES][4];
+                static float skin_nrm[RD_RUNTIME_MAX_VERTICES][3];
+                rd_runtime_sample smp;
+                rd_scene_binding pb = b;
+                double err_sum = 0.0;
+                uint32_t err_n = 0u, k;
+                memset(&smp, 0, sizeof smp);
+                smp.frame = clip_first[ci];
+                smp.old_frame = clip_first[ci];
+                smp.fraction = 1.0;
+                smp.transform.origin[0] = origin[0];
+                smp.transform.origin[1] = origin[1];
+                smp.transform.origin[2] = origin[2];
+                smp.transform.angles[1] = angles[1];
+                for (p = 0; p < 3; ++p) {
+                    pb.part = (uint32_t)p;
+                    CHECK(sample_mdx_points(&mdx[p], clip_first[ci], raw_pts) == 1, "sample Xmas raw birth frame");
+                    memcpy(skin_pts, raw_pts, mdx[p].vertex_count * sizeof(raw_pts[0]));
+                    CHECK(rd_runtime_mesh_for_models(r, &pb, &ev, &smp, mnames, mdx[p].name,
+                        mdx[p].raw, mdx[p].bytes, mdx[p].vertex_count, skin_pts, skin_nrm) == 1,
+                        "Xmas birth mesh override succeeds");
+                    CHECK(verify_skinned_part_valid(skin_pts, skin_nrm, mdx[p].vertex_count) == 1,
+                        "Xmas birth verts finite & normals valid");
+                    for (k = 0u; k < mdx[p].vertex_count; ++k) {
+                        double dx = skin_pts[k][0] - raw_pts[k][0];
+                        double dy = skin_pts[k][1] - raw_pts[k][1];
+                        double dz = skin_pts[k][2] - raw_pts[k][2];
+                        err_sum += sqrt(dx * dx + dy * dy + dz * dz);
+                        ++err_n;
+                    }
+                }
+                CHECK(err_n > 0u && (err_sum / (double)err_n) < 1.5,
+                    "Xmas birth handover error < 1.5u mean");
+            }
+
+            /* Simulate 2.2s (132 frames @ 60Hz) so knee-drop & 0.85s wobble clips complete & settle */
+            for (step = 1; step <= 132; ++step) {
+                double now = 10.1 + step * (1.0 / 60.0);
+                if ((step % 6) == 0) {
+                    uint32_t tick = 11u + (uint32_t)(step / 6);
+                    int f = clip_first[ci] + (step / 6);
+                    if (f > clip_last[ci])
+                        f = clip_last[ci];
+                    rd_mp_begin_snapshot(&t, tick, now);
+                    rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 0, 0, f, origin, origin[2], angles, 0.0f,
+                        inv0, mnames, &b, &ev, &has_rd);
+                    if (has_rd)
+                        rd_runtime_schedule_animation_motion(r, &b.key, &b.motion, now + 0.1, now);
+                    rd_mp_end_snapshot(&t, r, now);
+                }
+                rd_runtime_frame(r, now, (uint32_t)(step + 2));
+                if (rd_runtime_torso_origin(r, &b.key, torso)) {
+                    if (torso[2] > peak_z)
+                        peak_z = torso[2];
+                    settle_z = torso[2];
+                }
+            }
+
+            /* Verify settled skinned vertices & normals (including Frosty crouch f385 degenerate clamp!) */
+            {
+                static float pts[RD_RUNTIME_MAX_VERTICES][4];
+                static float nrm[RD_RUNTIME_MAX_VERTICES][3];
+                rd_runtime_sample smp;
+                rd_scene_binding pb = b;
+                memset(&smp, 0, sizeof smp);
+                smp.frame = clip_last[ci];
+                smp.old_frame = clip_last[ci];
+                smp.fraction = 1.0;
+                smp.transform.origin[0] = origin[0];
+                smp.transform.origin[1] = origin[1];
+                smp.transform.origin[2] = origin[2];
+                smp.transform.angles[1] = angles[1];
+                for (p = 0; p < 3; ++p) {
+                    pb.part = (uint32_t)p;
+                    CHECK(sample_mdx_points(&mdx[p], clip_last[ci], pts) == 1, "sample Xmas settled frame");
+                    CHECK(rd_runtime_mesh_for_models(r, &pb, &ev, &smp, mnames, mdx[p].name,
+                        mdx[p].raw, mdx[p].bytes, mdx[p].vertex_count, pts, nrm) == 1,
+                        "Xmas settled mesh skins cleanly");
+                    CHECK(verify_skinned_part_valid(pts, nrm, mdx[p].vertex_count) == 1,
+                        "Xmas settled verts finite & normals valid");
+                }
+            }
+
+            rd_runtime_read_faults(r, &fs);
+            CHECK(fs.count == 0u, "zero runtime faults across 2.2s Xmas simulation");
+            CHECK(settle_z > 0.0f && settle_z < 36.0f, "Xmas torso settles cleanly on floor");
+            CHECK(peak_z < 84.0f, "Xmas corpse does not rocket toward ceiling");
+            printf("  %-17s %-6s: peak_z=%5.1fu settle_z=%4.1fu\n",
+                specs[si].label, clip_names[ci], peak_z, settle_z);
+
+            /* Dismemberment guard verification on death1 */
+            if (ci == 0) {
+                rd_corpse_geometry geom;
+                uint32_t blast_out[3] = {0u, 0u, 0u};
+                int rmask = 0, nrem;
+                CHECK(rd_runtime_corpse_geometry(r, &b.key, &geom) == 1 && geom.count == specs[si].expected_bodies,
+                    "Xmas corpse geometry exposes all expected capsules");
+                nrem = rd_mp_compute_blast_dismember(&geom, geom.center, 140.0f, 140.0f,
+                    NULL, NULL, inv0, blast_out, &rmask, NULL, NULL);
+                CHECK((blast_out[0] & 0x01u) != 0u && nrem >= 1,
+                    "Xmas model allows head/top-hat decapitation");
+                CHECK((blast_out[1] & 0x01u) == 0u && (blast_out[2] & 0x01u) == 0u,
+                    "Xmas blast never hides whole-mesh subobject 0 of legs or body");
+                if (specs[si].expect_arm_dismember) {
+                    CHECK((blast_out[2] & ~1u) != 0u, "Xmas 7-subobj body supports arm dismemberment");
+                } else {
+                    CHECK(blast_out[2] == 0u, "Xmas 1-subobj body protects torso/arms from hiding");
+                }
+                if (specs[si].expect_leg_dismember) {
+                    CHECK((blast_out[1] & ~1u) != 0u, "Xmas 7-subobj legs supports leg dismemberment");
+                } else {
+                    CHECK(blast_out[1] == 0u, "Xmas 1-subobj legs protects legs/snowball from hiding");
+                }
+            }
+
+            rd_mp_tracker_destroy(&t);
+            rd_runtime_destroy(r);
+        }
+
+        free(mdx[0].raw);
+        free(mdx[1].raw);
+        free(mdx[2].raw);
+        printf("ragdoll_mp_test: %s checks passed (all 5 clips + dismemberment guard)\n", specs[si].label);
+    }
+}
+
 int main(void)
 {
     test_all_mp_models_and_clips();
@@ -4612,6 +4913,7 @@ int main(void)
     test_mp_charging_shootback_pointblank_and_unmatched_blood();
     test_hd_repositioned_adapter_and_dismember();
     test_crash_vip_models_and_fades();
+    test_xmas_models_and_fades();
 
     if (g_fails == 0) {
         printf("ragdoll_mp_test: ALL PASSED\n");

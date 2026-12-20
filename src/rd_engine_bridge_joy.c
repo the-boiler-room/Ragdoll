@@ -1166,11 +1166,47 @@ static int ensure_runtime(void)
     }
     {
         uint32_t n = 0, i;
+        int thugfloor_active = 0;
         const rd_model_variant *bmp = rd_mp_player_variant_bank(&n);
-        if (!register_bank(runtime, bmp, n)) {
-            destroy_runtime();
-            runtime_failed = 1;
-            return 0;
+        if (g_host.fs_load_file && g_host.fs_free_file) {
+            void *rb = NULL, *rh = NULL, *rl = NULL;
+            int lb = g_host.fs_load_file("players/male_thug/body.mdx", &rb);
+            int lh = g_host.fs_load_file("players/male_thug/head.mdx", &rh);
+            int ll = g_host.fs_load_file("players/male_thug/legs.mdx", &rl);
+            if (lb >= 92 && lh >= 92 && ll >= 92 && rb && rh && rl) {
+                int32_t hb[23], hh[23], hl[23];
+                memcpy(hb, rb, sizeof hb);
+                memcpy(hh, rh, sizeof hh);
+                memcpy(hl, rl, sizeof hl);
+                if (hb[0] == 0x58504449 && hb[1] == 4 && hb[6] == 262 && hb[9] == 386 &&
+                    hh[0] == 0x58504449 && hh[1] == 4 && hh[6] == 649 && hh[9] == 386 &&
+                    hl[0] == 0x58504449 && hl[1] == 4 && hl[6] == 181 && hl[9] == 386) {
+                    thugfloor_active = 1;
+                }
+            }
+            if (rb) g_host.fs_free_file(rb);
+            if (rh) g_host.fs_free_file(rh);
+            if (rl) g_host.fs_free_file(rl);
+        }
+        if (thugfloor_active) {
+            if (!rd_runtime_register_variant(runtime, RD_RIG_RUNT, rd_xmas_thugfloor_runtime_asset())) {
+                destroy_runtime();
+                runtime_failed = 1;
+                return 0;
+            }
+            if (debug_enabled())
+                HOST_PRINTF("cl_ragdoll: registered thugfloorxmas Santa male_thug override (RD_RIG_RUNT)\n");
+        }
+        for (i = 0; i < n; ++i) {
+            const rd_runtime_asset *va = bmp[i].asset;
+            if (thugfloor_active && va && va->parts[0].name &&
+                !strncmp(va->parts[0].name, "players/male_thug/", 18))
+                continue;
+            if (!rd_runtime_register_variant(runtime, bmp[i].rig, va)) {
+                destroy_runtime();
+                runtime_failed = 1;
+                return 0;
+            }
         }
         if (g_host.fs_load_file && g_host.fs_free_file) {
             for (i = 0; i < n; ++i) {
@@ -1181,6 +1217,9 @@ static int ensure_runtime(void)
                 int ok = 1;
                 unsigned int pi;
                 if (!va || !rest_verts)
+                    continue;
+                if (thugfloor_active && va->parts[0].name &&
+                    !strncmp(va->parts[0].name, "players/male_thug/", 18))
                     continue;
                 for (pi = 0; pi < 3u; ++pi) {
                     uint32_t slot = va->parts[pi].slot;
@@ -1208,6 +1247,15 @@ static int ensure_runtime(void)
                 }
             }
         }
+    }
+    if (!rd_runtime_register_asset(runtime, RD_RIG_FROSTY, rd_xmas_frosty_runtime_asset()) ||
+        !rd_runtime_register_asset(runtime, RD_RIG_HOMER, rd_xmas_homer_runtime_asset()) ||
+        !rd_runtime_register_variant(runtime, RD_RIG_FEMALE, rd_xmas_female_elf_runtime_asset()) ||
+        !rd_runtime_register_variant(runtime, RD_RIG_THUG, rd_xmas_male_snowman_runtime_asset()) ||
+        !rd_runtime_register_variant(runtime, RD_RIG_RUNT, rd_xmas_male_santa_runtime_asset())) {
+        destroy_runtime();
+        runtime_failed = 1;
+        return 0;
     }
     {
         const rd_runtime_asset *vip_asset = rd_vip_stock_runtime_asset();
@@ -2910,13 +2958,16 @@ static int joy_explosion_los(void *ctx, const float start[3], const float end[3]
 
 static const rd_runtime_asset *joy_find_asset_any_rig(const char *const names[3], uint32_t *out_rig)
 {
-    static const uint32_t rigs[5] = {RD_RIG_THUG, RD_RIG_RUNT, RD_RIG_FEMALE, RD_RIG_VIP_STOCK, RD_RIG_VIP_GMAN};
+    static const uint32_t rigs[7] = {
+        RD_RIG_THUG, RD_RIG_RUNT, RD_RIG_FEMALE,
+        RD_RIG_VIP_STOCK, RD_RIG_VIP_GMAN, RD_RIG_FROSTY, RD_RIG_HOMER
+    };
     uint32_t i;
     if (out_rig)
         *out_rig = 0u;
     if (!runtime || !names || !names[0] || !names[1] || !names[2])
         return NULL;
-    for (i = 0u; i < 5u; ++i) {
+    for (i = 0u; i < 7u; ++i) {
         const rd_runtime_asset *a = rd_runtime_find_model_tuple(runtime, NULL, rigs[i], names);
         if (a) {
             if (out_rig)

@@ -16,6 +16,15 @@ extern mmove_t thug_move_death1;
 extern mmove_t thug_move_death2,thug_move_death3,thug_move_death4,thug_move_death5;
 extern mmove_t thug_move_crch_dth;
 void thug_die(edict_t *,edict_t *,edict_t *,int,vec3_t,int,int);
+
+static int testdeath_debug_enabled(void)
+{
+    cvar_t *debug_deaths;
+    if (!gi.cvar) return 0;
+    debug_deaths = gi.cvar("g_ragdoll_debug_deaths", "0", 0);
+    return debug_deaths && debug_deaths->value != 0.0f;
+}
+
 #ifdef KP_RAGDOLL_WHORE
 void whore_die(edict_t *, edict_t *, edict_t *, int, vec3_t, int, int);
 #define RD_WHORE_MOVE(move,clip,selector) extern mmove_t move;
@@ -50,7 +59,7 @@ static void select_whore_death(edict_t *entity)
 {
     cvar_t *test;
     unsigned int i;
-    if (!gi.cvar || !whore_clip(entity->cast_info.currentmove)) return;
+    if (!testdeath_debug_enabled() || !whore_clip(entity->cast_info.currentmove)) return;
     test = gi.cvar("g_ragdoll_testdeath", "0", 0);
     if (!test) return;
     for (i = 0; i < sizeof whore_deaths / sizeof *whore_deaths; ++i) {
@@ -81,7 +90,7 @@ static uint32_t seated_bum_clip(const mmove_t *move)
 static void select_seated_bum_death(edict_t *entity)
 {
     cvar_t *test;
-    if (!gi.cvar || !seated_bum_clip(entity->cast_info.currentmove)) return;
+    if (!testdeath_debug_enabled() || !seated_bum_clip(entity->cast_info.currentmove)) return;
     test = gi.cvar("g_ragdoll_testdeath", "0", 0);
     if (!test) return;
     if (test->value == 1) entity->cast_info.currentmove = &bum_sit_move_death_r;
@@ -303,6 +312,7 @@ static int reset(uint32_t epoch,uint32_t flags,uint32_t tick)
     bind_services(NULL);
     memset(fatal_hits,0,sizeof fatal_hits);memset(pending_blasts,0,sizeof pending_blasts);
     if(!rd_events_reset(&channel,epoch,flags,tick)) return 0;
+    if(gi.cvar) gi.cvar("g_ragdoll_debug_deaths","0",0);
     /* ReadGame replaces the edict allocation before ReadLevel populates it.
      * Disabled/loading contexts must not inspect that transitional storage. */
     if(!channel.enabled) return 1;
@@ -612,20 +622,21 @@ void rd_game_sdk_died(edict_t *entity,int was_alive)
         if(supported && was_alive)select_seated_bum_death(entity);
     }else
 #endif
-    if(supported && rig==RD_RIG_THUG && was_alive && gi.cvar && human_clip(rig,entity)
+    if(supported && rig==RD_RIG_THUG && was_alive && testdeath_debug_enabled() && human_clip(rig,entity)
 #ifdef KP_RAGDOLL_STOCK_VARIANTS
        && !stock_variant(entity)
 #endif
        ) {
         mmove_t *moves[6]={&thug_move_death1,&thug_move_death2,&thug_move_death3,
             &thug_move_death4,&thug_move_death5,&thug_move_crch_dth};
+        cvar_t *test;
 #ifdef KP_RAGDOLL_VARIANTS
         if(entity->die==thug2_die){
             moves[0]=&thug2_move_death1;moves[1]=&thug2_move_death2;moves[2]=&thug2_move_death3;
             moves[3]=&thug2_move_death4;moves[4]=&thug2_move_death5;moves[5]=&thug2_move_crch_dth;
         }
 #endif
-        cvar_t *test=gi.cvar("g_ragdoll_testdeath","0",0);
+        test=gi.cvar("g_ragdoll_testdeath","0",0);
         if(test && test->value>=1 && test->value<=6 && test->value==(int)test->value)
             entity->cast_info.currentmove=moves[(int)test->value-1];
         else if((!test || test->value==0) && entity->cast_info.currentmove!=moves[5]) {
@@ -634,7 +645,7 @@ void rd_game_sdk_died(edict_t *entity,int was_alive)
         }
     }
 #ifdef KP_RAGDOLL_STOCK_VARIANTS
-    if(supported&&was_alive&&gi.cvar){
+    if(supported&&was_alive&&testdeath_debug_enabled()){
         int family=stock_variant(entity);
         if(family&&stock_death(family,entity->cast_info.currentmove,0)){
             cvar_t *test=gi.cvar("g_ragdoll_testdeath","0",0);
@@ -661,7 +672,7 @@ void rd_game_sdk_died(edict_t *entity,int was_alive)
 #ifdef KP_RAGDOLL_CANONICAL_CLIPS
     /* Default selection keeps the original SDK move and its frame callbacks.
      * Test locks may replace only a recognized, newly dead canonical move. */
-    if(supported&&was_alive&&gi.cvar&&canonical_death(rig,entity->cast_info.currentmove,0)
+    if(supported&&was_alive&&testdeath_debug_enabled()&&canonical_death(rig,entity->cast_info.currentmove,0)
 #ifdef KP_RAGDOLL_STOCK_VARIANTS
        && !stock_variant(entity)
 #endif
@@ -676,7 +687,7 @@ void rd_game_sdk_died(edict_t *entity,int was_alive)
     /* These bases currently have one completed clip. Both the all-completed
      * pool (0) and the death1 lock (1) select it after original effects run.
      * Other explicit locks retain the original fallback until completed. */
-    if(supported && rig!=RD_RIG_THUG && was_alive && gi.cvar && human_known_death(rig,entity->cast_info.currentmove)){
+    if(supported && rig!=RD_RIG_THUG && was_alive && testdeath_debug_enabled() && human_known_death(rig,entity->cast_info.currentmove)){
         cvar_t *test=gi.cvar("g_ragdoll_testdeath","0",0);
         if(test && (test->value==0 || test->value==1))entity->cast_info.currentmove=
             rig==RD_RIG_RUNT?&runt_move_death1:&bitch_move_death1;

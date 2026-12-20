@@ -477,13 +477,16 @@ static int find_death_clip_for_asset(const rd_runtime_asset *asset, int frame, c
 
 static const rd_runtime_asset *find_asset_any_rig(const rd_runtime *r, const char *const names[3], uint32_t *out_rig)
 {
-    static const uint32_t rigs[5] = { RD_RIG_THUG, RD_RIG_RUNT, RD_RIG_FEMALE, RD_RIG_VIP_STOCK, RD_RIG_VIP_GMAN };
+    static const uint32_t rigs[7] = {
+        RD_RIG_THUG, RD_RIG_RUNT, RD_RIG_FEMALE,
+        RD_RIG_VIP_STOCK, RD_RIG_VIP_GMAN, RD_RIG_FROSTY, RD_RIG_HOMER
+    };
     uint32_t i;
     if (out_rig)
         *out_rig = 0;
     if (!r || !names || !names[0] || !names[1] || !names[2])
         return NULL;
-    for (i = 0; i < 5; ++i) {
+    for (i = 0; i < 7; ++i) {
         const rd_runtime_asset *a = rd_runtime_find_model_tuple(r, NULL, rigs[i], names);
         if (a) {
             if (out_rig)

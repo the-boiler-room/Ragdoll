@@ -46,7 +46,7 @@ int rd_runtime_diagnostic_reference_stats(unsigned long *calls,double *gap)
 }
 #endif
 
-enum { RD_MOTION_QUEUE_CAPACITY=16, RD_ALT_HEAD_MAX_VERTICES=256 }; /* More than the snapshots in a one-second catch-up. */
+enum { RD_MOTION_QUEUE_CAPACITY=16, RD_ALT_HEAD_MAX_VERTICES=768 }; /* More than the snapshots in a one-second catch-up. */
 typedef struct {
     rd_snapshot_motion motion;
     double end, available;
@@ -2143,6 +2143,13 @@ static const float authored_normals[162][3]={
 #include "anorms.h"
 };
 
+static int asset_suppresses_live_mesh_morph(const rd_runtime_actor *a)
+{
+    const rd_runtime_part *lp;
+    if(!a||!a->asset||a->clip!=2u)return 0;
+    lp=part_for(a->asset,1u);
+    return lp&&lp->name&&!strcmp(lp->name,"players/male_frosty/legs.mdx");
+}
 static int rebuild(rd_runtime *r,rd_runtime_actor *a)
 {
     const rd_runtime_asset *asset=a->asset;
@@ -2156,7 +2163,8 @@ static int rebuild(rd_runtime *r,rd_runtime_actor *a)
     unsigned int i,j,k;
     int old_index=a->sample.old_frame,next_index=a->sample.frame;
     double scale=asset->metres_per_unit,inv_scale=1.0/scale,f=a->sample.fraction;
-    int tracking=a->frozen?a->frozen_tracking:(r->tuning.animation_tracking&&r->tuning.animation>0&&!a->free_ragdoll&&a->motion_valid);
+    int tracking=!asset_suppresses_live_mesh_morph(a)&&
+        (a->frozen?a->frozen_tracking:(r->tuning.animation_tracking&&r->tuning.animation>0&&!a->free_ragdoll&&a->motion_valid));
     if(a->cache_scene==r->scene||(a->frozen&&a->cache_scene&&
         !memcmp(a->previous,a->current,asset->bodies*sizeof(rd_skin_pose))))return 1;
     for(i=0;i<asset->bodies;++i)if(!rd_pose_interpolate(a->previous+i,a->current+i,r->fraction,poses+i))return 0;

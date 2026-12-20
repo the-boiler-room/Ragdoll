@@ -1539,6 +1539,141 @@ static void run_crash_vip_plugin_tests(const kpx_ragdoll_plugin_t *api)
     g_mock_fs_mode = MOCK_FS_NONE;
 }
 
+static void run_xmas_plugin_tests(const kpx_ragdoll_plugin_t *api)
+{
+    static const char *const xmas_cands[2] = {
+        "C:\\Games\\kingpin2\\xmas\\pak1.pak",
+        "..\\..\\..\\Games\\kingpin2\\xmas\\pak1.pak"
+    };
+    static const char *const crash_xmas_cands[2] = {
+        "C:\\Games\\kingpin2\\crash_xmas\\pak1.pak",
+        "..\\..\\..\\Games\\kingpin2\\crash_xmas\\pak1.pak"
+    };
+    static const char *const thugfloor_cands[2] = {
+        "C:\\Games\\kingpin2\\thugfloorxmas\\pak1.pak",
+        "..\\..\\..\\Games\\kingpin2\\thugfloorxmas\\pak1.pak"
+    };
+    const char *paks[3];
+    struct {
+        const char *label;
+        const char *dir;
+        const char *dir_slash;
+        int pak_group;
+        int expect_arm_dismember;
+        int expect_leg_dismember;
+    } specs[6] = {
+        {"male_frosty",   "players/male_frosty",  "players/male_frosty/",  0, 0, 0},
+        {"male_homer",    "players/male_homer",   "players/male_homer/",   0, 0, 0},
+        {"female_elf",    "players/female_elf",   "players/female_elf/",   1, 1, 0},
+        {"male_snowman",  "players/male_snowman", "players/male_snowman/", 1, 1, 1},
+        {"male_santa",    "players/male_santa",   "players/male_santa/",   1, 1, 1},
+        {"thugfloorxmas", "players/male_thug",    "players/male_thug/",    2, 1, 1}
+    };
+    int si;
+
+    paks[0] = find_plugin_optional_pak("KPX_TEST_XMAS_PAK", xmas_cands, 2, "players/male_frosty/body.mdx");
+    paks[1] = find_plugin_optional_pak("KPX_TEST_CRASH_XMAS_PAK", crash_xmas_cands, 2, "players/female_elf/body.mdx");
+    paks[2] = find_plugin_optional_pak("KPX_TEST_THUGFLOOR_XMAS_PAK", thugfloor_cands, 2, "players/male_thug/body.mdx");
+
+    /* Verify new Xmas fade cvars registered cleanly without hitting cvar cap */
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_frosty_death3") - 0.85f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_frosty_death3 = 0.85");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_frosty_crouch") - 0.45f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_frosty_crouch = 0.45");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_homer_death1") - 0.35f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_homer_death1 = 0.35");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_homer_death2") - 0.1f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_homer_death2 = 0.1");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_female_elf_death3") - 1.9f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_female_elf_death3 = 1.9");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_snowman_death3") - 1.9f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_snowman_death3 = 1.9");
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_fadestart_male_santa_death3") - 1.9f) < 1e-4f,
+        "ragdoll.dll registered cl_ragdoll_fadestart_male_santa_death3 = 1.9");
+
+    g_client_active = 1;
+    mock_cvar_set("cl_ragdoll", "1");
+    mock_cvar_set("cl_ragdoll_client_dismember", "1");
+    api->attach_renderer((void *)GetModuleHandleA(NULL));
+
+    for (si = 0; si < 6; ++si) {
+        char p0[128], p1[128], p2[128], mapname[64];
+        unsigned char *r0 = NULL, *r1 = NULL, *r2 = NULL;
+        uint32_t l0 = 0u, l1 = 0u, l2 = 0u;
+        float org[3] = {100.0f, 100.0f, 24.0f};
+        float blast_off[3] = {0.0f, 0.0f, 0.0f};
+        float torso_out[3] = {0.0f, 0.0f, 0.0f};
+        uint32_t inv_out[3] = {0u, 0u, 0u};
+
+        if (!paks[specs[si].pak_group]) {
+            printf("ragdoll_plugin_test: skipping %s (pak not present)\n", specs[si].label);
+            continue;
+        }
+        snprintf(p0, sizeof p0, "%s/head.mdx", specs[si].dir);
+        snprintf(p1, sizeof p1, "%s/legs.mdx", specs[si].dir);
+        snprintf(p2, sizeof p2, "%s/body.mdx", specs[si].dir);
+        snprintf(g_mock_pak_path, sizeof g_mock_pak_path, "%s", paks[specs[si].pak_group]);
+        g_mock_fs_mode = MOCK_FS_PAK;
+        g_now = 200.0 + si * 25.0;
+        g_sframe = 2000 + si * 250;
+        snprintf(mapname, sizeof mapname, "maps/xmas_%s_test.bsp", specs[si].label);
+        api->client_map(mapname);
+
+        check(read_pak_entry_bytes(g_mock_pak_path, p0, &r0, &l0) &&
+              read_pak_entry_bytes(g_mock_pak_path, p1, &r1, &l1) &&
+              read_pak_entry_bytes(g_mock_pak_path, p2, &r2, &l2),
+              "read Xmas player model parts from PAK in plugin test");
+        memset(g_mdx, 0, sizeof g_mdx);
+        check(parse_mock_mdx_buf(p0, r0, l0, &g_mdx[0]) &&
+              parse_mock_mdx_buf(p1, r1, l1, &g_mdx[1]) &&
+              parse_mock_mdx_buf(p2, r2, l2, &g_mdx[2]),
+              "parsed Xmas MDX headers in plugin test");
+        g_mdx_loaded = 1;
+
+        run_plugin_model_case(api, (uint32_t)(40 + si), 20 + si, specs[si].dir_slash,
+            p0, p1, p2, org, blast_off, 1, torso_out, inv_out);
+        check(g_mesh_override_count > 0 && g_mesh_override_parts == 7 &&
+              g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+            "ragdoll.dll skins all 3 Xmas model parts cleanly with zero bad verts/normals");
+        check((inv_out[1] & 0x01u) == 0u && (inv_out[2] & 0x01u) == 0u,
+            "ragdoll.dll Xmas blast never hides subobject 0 of legs or body");
+        if (!specs[si].expect_leg_dismember)
+            check(inv_out[1] == 0u, "ragdoll.dll Xmas 1-subobj legs stay visible");
+        if (!specs[si].expect_arm_dismember)
+            check(inv_out[2] == 0u, "ragdoll.dll Xmas 1-subobj body stays visible");
+
+        free(g_mdx[0].raw);
+        free(g_mdx[1].raw);
+        free(g_mdx[2].raw);
+        memset(g_mdx, 0, sizeof g_mdx);
+        g_mdx_loaded = 0;
+        printf("ragdoll_plugin_test: %s end-to-end checks passed (torso=(%.1f,%.1f,%.1f) inv=%x/%x/%x)\n",
+            specs[si].label, torso_out[0], torso_out[1], torso_out[2], inv_out[0], inv_out[1], inv_out[2]);
+    }
+
+    /* Reload-to-stock hygiene after thugfloorxmas male_thug override */
+    if (paks[2] && load_test_mdx_set()) {
+        float org[3] = {100.0f, 100.0f, 24.0f};
+        float torso_out[3] = {0.0f, 0.0f, 0.0f};
+        uint32_t inv_out[3] = {0u, 0u, 0u};
+        g_mock_fs_mode = MOCK_FS_STOCK;
+        g_now = 400.0;
+        g_sframe = 4000;
+        api->client_map("maps/post_thugfloor_stock_test.bsp");
+        run_plugin_model_case(api, 50u, 30, "players/male_thug/",
+            "players/male_thug/head.mdx", "players/male_thug/legs.mdx", "players/male_thug/body.mdx",
+            org, NULL, 0, torso_out, inv_out);
+        check(g_mesh_override_count > 0 && g_mesh_override_parts == 7 &&
+              g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+            "stock male_thug cleanly restored after thugfloorxmas override");
+        free_test_mdx_set();
+    }
+
+    api->detach_renderer();
+    g_client_active = 0;
+    g_mock_fs_mode = MOCK_FS_NONE;
+}
+
 int main(int argc, char **argv)
 {
     const char *dll_path = (argc > 1 && argv[1][0]) ? argv[1] : "build-opt\\ragdoll.dll";
@@ -1628,6 +1763,7 @@ int main(int argc, char **argv)
         run_inline_brush_tests(api);
         run_fredz_and_hd_compat_tests(api);
         run_crash_vip_plugin_tests(api);
+        run_xmas_plugin_tests(api);
         api->disconnect();
         api->shutdown();
     }

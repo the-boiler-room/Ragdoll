@@ -5,8 +5,8 @@
 #include "rd_bridge.h"
 #include "rd_handover.h"
 
-#define RD_RUNTIME_MAX_VERTICES 1024
-#define RD_RUNTIME_MAX_ASSETS 32
+#define RD_RUNTIME_MAX_VERTICES 1536
+#define RD_RUNTIME_MAX_ASSETS 64
 /* Render records follow entity lifetimes; only the physics world has 16 slots. */
 #define RD_RUNTIME_MAX_ACTORS RD_ENTITY_CAPACITY
 typedef struct rd_runtime_part_s {

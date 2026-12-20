@@ -21,4 +21,11 @@ const float (*rd_mp_player_rest_vertices(const struct rd_runtime_asset_s *asset)
 /* Crash mod VIP player models: stock Crash VIP (pak1.pak) and Hypov8/G-Man HD VIP (kpx_crash_hypov8.pak). */
 const struct rd_runtime_asset_s *rd_vip_stock_runtime_asset(void);
 const struct rd_runtime_asset_s *rd_vip_gman_runtime_asset(void);
+/* Xmas player models: Frosty, Homer (xmas), Elf, Snowman, Santa (crash_xmas), Santa-thug (thugfloorxmas). */
+const struct rd_runtime_asset_s *rd_xmas_frosty_runtime_asset(void);
+const struct rd_runtime_asset_s *rd_xmas_homer_runtime_asset(void);
+const struct rd_runtime_asset_s *rd_xmas_female_elf_runtime_asset(void);
+const struct rd_runtime_asset_s *rd_xmas_male_snowman_runtime_asset(void);
+const struct rd_runtime_asset_s *rd_xmas_male_santa_runtime_asset(void);
+const struct rd_runtime_asset_s *rd_xmas_thugfloor_runtime_asset(void);
 #endif
