@@ -10,6 +10,12 @@
 #define RD_MP_RECENT_HIT_CAP 128
 #define RD_MP_PENDING_IMPACT_CAP 64
 #define RD_MP_EXT_CAP 32
+#define RD_MP_TICK_HIST_CAP 16
+
+typedef struct {
+    uint32_t tick;
+    double time;
+} rd_mp_tick_sample;
 
 #define RD_MP_WEAPON_NONE (-1)
 #define RD_MP_WEAPON_FLAMETHROWER (-2)
@@ -78,8 +84,17 @@ typedef struct {
     float prev_scale;
     float start_z;
     float last_z;
+    double last_z_time;
     float sink_base_z;
     int small_drop_count;
+    uint32_t anim_tick;
+    int anim_frame;
+    int anim_prev_frame;
+    double anim_frame_time;
+    double anim_last_dt;
+    double anim_period;
+    double anim_end_time;
+    double anim_avail_time;
     float death_origin[3];
     float locked_origin[3];
     float locked_angles[3];
@@ -147,6 +162,14 @@ typedef struct {
     double expire_time;
     int frame;
     float scale;
+    uint32_t anim_tick;
+    int anim_frame;
+    int anim_prev_frame;
+    double anim_frame_time;
+    double anim_last_dt;
+    double anim_period;
+    double anim_end_time;
+    double anim_avail_time;
     char model_names[3][128];
     uint32_t invisible_objects[3];
     uint32_t client_invisible[3];
@@ -212,6 +235,10 @@ typedef struct {
     uint32_t death_sequence;
     uint32_t server_tick;
     double now;
+    double tick_interval;
+    rd_mp_tick_sample tick_hist[RD_MP_TICK_HIST_CAP];
+    uint32_t tick_hist_head;
+    uint32_t tick_hist_count;
     int in_snapshot;
     rd_mp_slot_state *slots;
     uint32_t slot_capacity;
@@ -245,6 +272,9 @@ void rd_mp_tracker_set_retire_callback(rd_mp_tracker *t, rd_mp_retire_fn fn, voi
 void rd_mp_tracker_set_client_dismember(rd_mp_tracker *t, int enabled);
 
 void rd_mp_begin_snapshot(rd_mp_tracker *t, uint32_t server_tick, double now);
+double rd_mp_tick_interval(const rd_mp_tracker *t);
+int rd_mp_slot_motion_timing(const rd_mp_tracker *t, uint32_t slot_num,
+    double *out_end, double *out_duration, double *out_available);
 void rd_mp_observe_alive(rd_mp_tracker *t, uint32_t slot_num, const float origin[3], const float angles[3], double now);
 void rd_mp_observe_alive_info(rd_mp_tracker *t, uint32_t slot_num, int skinnum,
     const float origin[3], const float angles[3], float scale, const char *const model_names[3], double now);

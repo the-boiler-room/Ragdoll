@@ -181,6 +181,7 @@ typedef struct {
     uint32_t clip;
     uint32_t birth_tick;
     uint32_t last_scheduled_tick;
+    uint32_t anim_step;
     int first_frame;
     int last_frame;
     int frame;
@@ -980,10 +981,16 @@ static int sync_inline_entity_cb(
     if (!inline_pose(cur_origin, cur_angles, &last))
         return 1;
 
-    if (entry && entry->mover)
+    if (entry && entry->mover) {
+        double tick_sec = mp_tracker_ready ? rd_mp_tick_interval(&mp_tracker) : 0.1;
+        int max_gap = (tick_sec > 0.005) ? (int)(0.22 / tick_sec) : 2;
+        if (max_gap < 2)
+            max_gap = 2;
+        if (max_gap > 10)
+            max_gap = 10;
         use_cont = (continuous && prev_origin && prev_angles &&
-            server_frame > entry->tick && (server_frame - entry->tick) <= 2);
-    else
+            server_frame > entry->tick && (server_frame - entry->tick) <= max_gap);
+    } else
         use_cont = (continuous && prev_origin && prev_angles);
 
     if (use_cont) {
@@ -1343,8 +1350,11 @@ static int joy_mesh_cb(const rd_scene_binding *binding, const void *entity, cons
             }
         }
         if (sc) {
-            if (!rd_runtime_body_mask(runtime, &sc->key) && binding->motion.tick > 0u)
+            if (!rd_runtime_body_mask(runtime, &sc->key) && binding->motion.tick > 0u) {
                 sc->birth_tick = binding->motion.tick;
+                if (sc->last_scheduled_tick < sc->birth_tick)
+                    sc->last_scheduled_tick = sc->birth_tick;
+            }
             memset(&event, 0, sizeof event);
             event.version = RD_BRIDGE_VERSION;
             event.bytes = sizeof event;
@@ -1397,7 +1407,7 @@ static int joy_mesh_cb(const rd_scene_binding *binding, const void *entity, cons
                 event.key = s->key;
                 event.rig = s->rig;
                 event.clip = s->clip;
-                event.server_tick = s->impact_valid ? s->impact_death_tick : mp_tracker.server_tick;
+                event.server_tick = s->impact_valid ? s->impact_death_tick : ((s->anim_tick > 0u) ? s->anim_tick : 1u);
                 event.sequence = s->death_sequence ? s->death_sequence : 1u;
                 event.scale = s->scale;
                 event.impact_valid = s->impact_valid;
@@ -2418,8 +2428,16 @@ void rd_joy_observe_entity(
         if (vis_ok < 0) {
             rd_runtime_remove(runtime, &b.key);
         } else if (vis_ok > 0) {
-            rd_runtime_schedule_animation_motion(runtime, &b.key, &b.motion,
-                mp_tracker.now + 0.1, mp_tracker.now);
+            double anim_end = mp_tracker.now + 0.1;
+            double anim_dur = 0.1;
+            double anim_avail = mp_tracker.now;
+            if (rd_mp_slot_motion_timing(&mp_tracker, entnum, &anim_end, &anim_dur, &anim_avail)) {
+                rd_runtime_schedule_animation_motion_span(runtime, &b.key, &b.motion,
+                    anim_end, anim_dur, anim_avail);
+            } else {
+                rd_runtime_schedule_animation_motion(runtime, &b.key, &b.motion,
+                    mp_tracker.now + 0.1, mp_tracker.now);
+            }
         }
     }
 }
@@ -2455,15 +2473,17 @@ int rd_joy_has_actor(uint32_t entnum)
 
 static void joy_bind_synthetic(int render_ent_index, const rd_synth_corpse *sc)
 {
-    uint32_t i;
+    uint32_t i, tick;
     if (render_ent_index < 0 || !sc || !ensure_bindings(render_ent_index + 1))
         return;
+    tick = (sc->last_scheduled_tick > 0u) ? sc->last_scheduled_tick
+        : (sc->birth_tick > 0u ? sc->birth_tick : 1u);
     bindings[render_ent_index].key = sc->key;
     bindings[render_ent_index].part = 0u;
     memset(&bindings[render_ent_index].motion, 0, sizeof bindings[render_ent_index].motion);
     bindings[render_ent_index].motion.valid = 1u;
-    bindings[render_ent_index].motion.tick = mp_tracker.server_tick > 0u ? mp_tracker.server_tick : 1u;
-    bindings[render_ent_index].motion.previous_tick = bindings[render_ent_index].motion.tick - 1u;
+    bindings[render_ent_index].motion.tick = tick;
+    bindings[render_ent_index].motion.previous_tick = tick - 1u;
     bindings[render_ent_index].motion.frame = sc->frame;
     bindings[render_ent_index].motion.previous_frame = sc->prev_frame;
     for (i = 0; i < 3u; ++i) {
@@ -2496,14 +2516,16 @@ void rd_joy_bind_entity(int render_ent_index, uint32_t slot, uint32_t part)
     for (i = 0; i < mp_tracker.slot_capacity; ++i) {
         const rd_mp_slot_state *s = &mp_tracker.slots[i];
         if (s->active && s->has_actor && i == slot) {
+            uint32_t tick = (s->anim_tick > 0u) ? s->anim_tick
+                : (mp_tracker.server_tick > 0u ? mp_tracker.server_tick : 1u);
             bindings[render_ent_index].key = s->key;
             bindings[render_ent_index].part = part;
             memset(&bindings[render_ent_index].motion, 0, sizeof bindings[render_ent_index].motion);
             bindings[render_ent_index].motion.valid = 1u;
-            bindings[render_ent_index].motion.tick = mp_tracker.server_tick > 0 ? mp_tracker.server_tick : 1u;
-            bindings[render_ent_index].motion.previous_tick = bindings[render_ent_index].motion.tick - 1u;
-            bindings[render_ent_index].motion.frame = s->frame;
-            bindings[render_ent_index].motion.previous_frame = s->prev_frame;
+            bindings[render_ent_index].motion.tick = tick;
+            bindings[render_ent_index].motion.previous_tick = tick - 1u;
+            bindings[render_ent_index].motion.frame = s->anim_frame;
+            bindings[render_ent_index].motion.previous_frame = s->anim_prev_frame;
             memcpy(bindings[render_ent_index].motion.origin, s->motion_origin, sizeof s->motion_origin);
             memcpy(bindings[render_ent_index].motion.previous_origin, s->motion_prev_origin, sizeof s->motion_prev_origin);
             memcpy(bindings[render_ent_index].motion.angles, s->motion_angles, sizeof s->motion_angles);
@@ -2752,32 +2774,60 @@ void rd_joy_emit_synthetic_corpses(void)
                 sc->sinking = 1;
                 rd_runtime_set_visual_z_offset(runtime, &sc->key, dz, 1);
             } else if (!sc->promoted && !sc->sinking) {
-                uint32_t cur_tick = (mp_tracker.server_tick > 0u) ? mp_tracker.server_tick : sc->birth_tick;
-                uint32_t elapsed = (cur_tick > sc->birth_tick) ? (cur_tick - sc->birth_tick) : 0u;
-                int target_frame = sc->first_frame + (int)elapsed;
-                if (target_frame > sc->last_frame)
-                    target_frame = sc->last_frame;
-                sc->frame = target_frame;
-                sc->prev_frame = (target_frame > sc->first_frame) ? (target_frame - 1) : sc->first_frame;
-                if (cur_tick > sc->last_scheduled_tick && rd_runtime_body_mask(runtime, &sc->key) != 0u) {
-                    rd_snapshot_motion m;
-                    int ax;
-                    memset(&m, 0, sizeof m);
-                    m.valid = 1u;
-                    m.tick = cur_tick;
-                    m.previous_tick = cur_tick - 1u;
-                    m.frame = sc->frame;
-                    m.previous_frame = sc->prev_frame;
-                    for (ax = 0; ax < 3; ++ax) {
-                        m.origin[ax] = sc->origin[ax];
-                        m.previous_origin[ax] = sc->origin[ax];
-                        m.angles[ax] = sc->angles[ax];
-                        m.previous_angles[ax] = sc->angles[ax];
+                uint32_t target_step = (age > 0.0) ? (uint32_t)floor(age / 0.1) : 0u;
+                if (target_step > sc->anim_step) {
+                    uint32_t step_end_idx = target_step;
+                    if (step_end_idx > sc->anim_step + 4u)
+                        sc->anim_step = step_end_idx - 1u;
+                    while (sc->anim_step < step_end_idx) {
+                        int next_frame;
+                        sc->anim_step++;
+                        next_frame = sc->first_frame + (int)sc->anim_step;
+                        if (next_frame > sc->last_frame)
+                            next_frame = sc->last_frame;
+                        if (next_frame != sc->frame) {
+                            sc->prev_frame = sc->frame;
+                            sc->frame = next_frame;
+                            if (rd_runtime_body_mask(runtime, &sc->key) != 0u) {
+                                rd_snapshot_motion m;
+                                uint32_t anim_tick;
+                                double step_avail = sc->birth_time + (double)sc->anim_step * 0.1;
+                                double step_end = step_avail + 0.1;
+                                int ax;
+                                if (step_avail > now)
+                                    step_avail = now;
+                                if (step_end < now + 0.02) {
+                                    step_avail = now;
+                                    step_end = now + 0.1;
+                                }
+                                if (sc->last_scheduled_tick == 0u)
+                                    sc->last_scheduled_tick = (sc->birth_tick > 0u) ? sc->birth_tick : 1u;
+                                anim_tick = sc->last_scheduled_tick + 1u;
+                                if (anim_tick == 0u)
+                                    anim_tick = 1u;
+                                memset(&m, 0, sizeof m);
+                                m.valid = 1u;
+                                m.tick = anim_tick;
+                                m.previous_tick = anim_tick - 1u;
+                                m.frame = sc->frame;
+                                m.previous_frame = sc->prev_frame;
+                                for (ax = 0; ax < 3; ++ax) {
+                                    m.origin[ax] = sc->origin[ax];
+                                    m.previous_origin[ax] = sc->origin[ax];
+                                    m.angles[ax] = sc->angles[ax];
+                                    m.previous_angles[ax] = sc->angles[ax];
+                                }
+                                m.scale = sc->scale;
+                                m.previous_scale = sc->scale;
+                                rd_runtime_schedule_animation_motion_span(runtime, &sc->key, &m, step_end, 0.1, step_avail);
+                                sc->last_scheduled_tick = anim_tick;
+                            }
+                        } else {
+                            sc->prev_frame = sc->frame;
+                            sc->anim_step = step_end_idx;
+                            break;
+                        }
                     }
-                    m.scale = sc->scale;
-                    m.previous_scale = sc->scale;
-                    rd_runtime_schedule_animation_motion(runtime, &sc->key, &m, (double)cur_tick * 0.1, now);
-                    sc->last_scheduled_tick = cur_tick;
                 }
             }
         }

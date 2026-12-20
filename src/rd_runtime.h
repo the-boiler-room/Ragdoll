@@ -148,6 +148,10 @@ int rd_runtime_animation_motion(rd_runtime *,const rd_entity_key *,const rd_snap
  * arrival_time. Interpolation still targets the original packet endpoint. */
 int rd_runtime_schedule_animation_motion(rd_runtime *,const rd_entity_key *,const rd_snapshot_motion *,
     double endpoint_time,double arrival_time);
+/* Same as rd_runtime_schedule_animation_motion with an explicit motion interval
+ * duration in seconds (default 0.1s for 10 Hz animation frames). */
+int rd_runtime_schedule_animation_motion_span(rd_runtime *,const rd_entity_key *,const rd_snapshot_motion *,
+    double endpoint_time,double duration_seconds,double arrival_time);
 /* Capture-scene-only opt-in experiment. Borrow the selected clip's per-frame
  * ai_move distances. The caller supplies its actual SDK distance scale and
  * physical XY velocity in m/s, including any already-applied impact gain.

@@ -46,10 +46,10 @@ int rd_runtime_diagnostic_reference_stats(unsigned long *calls,double *gap)
 }
 #endif
 
-enum { RD_MOTION_QUEUE_CAPACITY=16, RD_ALT_HEAD_MAX_VERTICES=768 }; /* More than the snapshots in a one-second catch-up. */
+enum { RD_MOTION_QUEUE_CAPACITY=32, RD_ALT_HEAD_MAX_VERTICES=768 }; /* More than the snapshots in a catch-up even at 40+ Hz. */
 typedef struct {
     rd_snapshot_motion motion;
-    double end, available;
+    double end, duration, available;
 } rd_scheduled_motion;
 
 typedef struct rd_runtime_actor_s {
@@ -71,8 +71,8 @@ typedef struct rd_runtime_actor_s {
     rd_snapshot_motion motion,previous_motion;
     rd_scheduled_motion motion_queue[RD_MOTION_QUEUE_CAPACITY];
     unsigned int motion_queue_head,motion_queue_count;
-    rd_snapshot_motion dormant_motion;double dormant_motion_end;int dormant_motion_valid,frozen_tracking;
-    double motion_end,previous_motion_end,held_time,impact_offset[3],impact_velocity[3];
+    rd_snapshot_motion dormant_motion;double dormant_motion_end,dormant_motion_duration;int dormant_motion_valid,frozen_tracking;
+    double motion_end,motion_duration,previous_motion_end,previous_motion_duration,held_time,impact_offset[3],impact_velocity[3];
     uint32_t snapped_motion_tick;
     int motion_valid,previous_motion_valid,birth_from_living_pose,birth_published;
     const double *authored_distances;
@@ -741,9 +741,15 @@ static int valid_animation_motion(const rd_runtime_actor *a,const rd_snapshot_mo
     return rd_runtime_asset_pose(a->asset,motion->previous_frame)&&rd_runtime_asset_pose(a->asset,motion->frame);
 }
 
-static int apply_animation_motion(rd_runtime_actor *a,const rd_snapshot_motion *motion,double end)
+static double sanitize_motion_duration(double duration)
+{
+    return (finite_value(duration)&&duration>=0.005&&duration<=1.0)?duration:0.1;
+}
+
+static int apply_animation_motion(rd_runtime_actor *a,const rd_snapshot_motion *motion,double end,double duration)
 {
     rd_snapshot_motion reference=*motion;
+    double dur=sanitize_motion_duration(duration);
     if(a->motion_valid&&motion->tick<a->motion.tick)return 0;
     if(a->birth_from_living_pose){
         /* When physics takes over before the first death frame, keep the
@@ -754,18 +760,19 @@ static int apply_animation_motion(rd_runtime_actor *a,const rd_snapshot_motion *
     }
     if(a->frozen){
         if(a->dormant_motion_valid&&motion->tick<a->dormant_motion.tick)return 0;
-        a->dormant_motion=reference;a->dormant_motion_end=end;a->dormant_motion_valid=1;return 1;
+        a->dormant_motion=reference;a->dormant_motion_end=end;a->dormant_motion_duration=dur;a->dormant_motion_valid=1;return 1;
     }
     if(a->motion_valid&&motion->tick>a->motion.tick){
 #ifdef RD_TRACKING_DIAGNOSTICS
         if(a->authored_distances&&a->motion.frame!=motion->previous_frame)++a->authored_gaps;
 #endif
-        a->previous_motion=a->motion;a->previous_motion_end=a->motion_end;a->previous_motion_valid=1;
+        a->previous_motion=a->motion;a->previous_motion_end=a->motion_end;
+        a->previous_motion_duration=sanitize_motion_duration(a->motion_duration);a->previous_motion_valid=1;
     }
     a->motion=reference;
     if(motion->tick==a->snapped_motion_tick&&motion->frame==a->sample.frame)
         a->motion.previous_frame=motion->frame;
-    a->motion_end=end;a->motion_valid=1;a->cached_anim_valid=0;return 1;
+    a->motion_end=end;a->motion_duration=dur;a->motion_valid=1;a->cached_anim_valid=0;return 1;
 }
 
 static int follow_removed(const rd_runtime *r,const rd_runtime_actor *a,rd_skin_pose *poses);
@@ -798,17 +805,17 @@ int rd_runtime_animation_motion(rd_runtime *r,const rd_entity_key *key,const rd_
 {
     rd_runtime_actor *a=find(r,key);
     if(!a||a->sinking)return 0;
-    return valid_animation_motion(a,motion,end)&&apply_animation_motion(a,motion,end);
+    return valid_animation_motion(a,motion,end)&&apply_animation_motion(a,motion,end,0.1);
 }
 
-int rd_runtime_schedule_animation_motion(rd_runtime *r,const rd_entity_key *key,
-    const rd_snapshot_motion *motion,double end,double available)
+int rd_runtime_schedule_animation_motion_span(rd_runtime *r,const rd_entity_key *key,
+    const rd_snapshot_motion *motion,double end,double duration,double available)
 {
     rd_runtime_actor *a=find(r,key);
     unsigned int tail;
     uint32_t latest=0;
     if(!r||r->failed||!a||a->sinking||(!a->body&&!a->dormant)||!motion||!motion->valid||
-       !finite_value(end)||!finite_value(available))return 0;
+       !finite_value(end)||!finite_value(duration)||duration<0.005||duration>1.0||!finite_value(available))return 0;
     tail=(a->motion_queue_head+a->motion_queue_count)%RD_MOTION_QUEUE_CAPACITY;
     if(a->motion_queue_count){
         const rd_scheduled_motion *last=a->motion_queue+(tail+RD_MOTION_QUEUE_CAPACITY-1)%RD_MOTION_QUEUE_CAPACITY;
@@ -820,9 +827,16 @@ int rd_runtime_schedule_animation_motion(rd_runtime *r,const rd_entity_key *key,
     if(a->motion_queue_count==RD_MOTION_QUEUE_CAPACITY||!valid_animation_motion(a,motion,end))return 0;
     a->motion_queue[tail].motion=*motion;
     a->motion_queue[tail].end=end;
+    a->motion_queue[tail].duration=duration;
     a->motion_queue[tail].available=available;
     ++a->motion_queue_count;
     return 1;
+}
+
+int rd_runtime_schedule_animation_motion(rd_runtime *r,const rd_entity_key *key,
+    const rd_snapshot_motion *motion,double end,double available)
+{
+    return rd_runtime_schedule_animation_motion_span(r,key,motion,end,0.1,available);
 }
 
 static void advance_animation_motion(rd_runtime_actor *a,double now)
@@ -830,7 +844,7 @@ static void advance_animation_motion(rd_runtime_actor *a,double now)
     while(a->motion_queue_count){
         const rd_scheduled_motion *pending=a->motion_queue+a->motion_queue_head;
         if(pending->available>now+1e-9)break;
-        apply_animation_motion(a,&pending->motion,pending->end);
+        apply_animation_motion(a,&pending->motion,pending->end,pending->duration);
         a->motion_queue_head=(a->motion_queue_head+1)%RD_MOTION_QUEUE_CAPACITY;
         --a->motion_queue_count;
     }
@@ -908,7 +922,8 @@ static int wake_dormant(rd_runtime *r,rd_runtime_actor *a)
     if(a->free_vertical)rd_physics_actor_release_vertical(a->body);
     if(a->free_horizontal)rd_physics_actor_release_horizontal(a->body);
     a->frozen=0;
-    if(a->dormant_motion_valid&&!rd_runtime_animation_motion(r,&a->key,&a->dormant_motion,a->dormant_motion_end)){
+    if(a->dormant_motion_valid&&(!valid_animation_motion(a,&a->dormant_motion,a->dormant_motion_end)||
+        !apply_animation_motion(a,&a->dormant_motion,a->dormant_motion_end,a->dormant_motion_duration))){
         a->frozen=1;rd_physics_remove_actor(r->world,a->body);a->body=NULL;return 0;}
     a->dormant_motion_valid=0;
     if(a->dormant)rd_physics_remove_dormant(r->world,a->dormant);a->dormant=NULL;
@@ -2028,7 +2043,7 @@ int rd_runtime_actor_horizontal_carrier(rd_runtime *r,const rd_entity_key *key,c
 static int animation_sample(const rd_runtime *r,rd_runtime_actor *a,double time,rd_skin_pose *poses,
     rd_model_transform *transform,double *fraction,const rd_snapshot_motion **selected_motion)
 {
-    const rd_snapshot_motion *m=&a->motion;double end=a->motion_end,f;unsigned int i,j;(void)r;
+    const rd_snapshot_motion *m=&a->motion;double end=a->motion_end,dur=sanitize_motion_duration(a->motion_duration),f;unsigned int i,j;(void)r;
     const rd_runtime_clip *clip=rd_runtime_asset_clip(a->asset,a->clip);
     const rd_skin_pose *first,*last;rd_prepared_transform pt;
 #if defined(RD_TRACKING_DIAGNOSTICS) || defined(KP_RAGDOLL_MOTION_CANDIDATE)
@@ -2044,8 +2059,9 @@ static int animation_sample(const rd_runtime *r,rd_runtime_actor *a,double time,
     /* A render can deliver the next snapshot before its earlier fixed steps
      * are drained. Keep their reference interval instead of clamping every
      * one of those steps to the newer snapshot's first pose. */
-    if(a->previous_motion_valid&&time<end-.1-1e-9){m=&a->previous_motion;end=a->previous_motion_end;}
-    f=1+(time-end)/.1;
+    if(a->previous_motion_valid&&time<end-dur-1e-9){
+        m=&a->previous_motion;end=a->previous_motion_end;dur=sanitize_motion_duration(a->previous_motion_duration);}
+    f=1+(time-end)/dur;
     first=rd_runtime_clip_pose(a->asset,clip,m->previous_frame);
     last=rd_runtime_clip_pose(a->asset,clip,m->frame);
     if(!a->motion_valid||!first||!last)return 0;if(f<0)f=0;if(f>1)f=1;*fraction=f;

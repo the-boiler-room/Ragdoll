@@ -1674,6 +1674,144 @@ static void run_xmas_plugin_tests(const kpx_ragdoll_plugin_t *api)
     g_mock_fs_mode = MOCK_FS_NONE;
 }
 
+static void run_sv_fps_40_plugin_tests(const kpx_ragdoll_plugin_t *api)
+{
+    static const char *const mnames[3] = {
+        "players/male_thug/head.mdx",
+        "players/male_thug/legs.mdx",
+        "players/male_thug/body.mdx"
+    };
+    uint32_t inv0[3] = {0u, 0u, 0u};
+    float angles[3] = {0.0f, 0.0f, 0.0f};
+    float run_org[3] = {0.0f, 0.0f, 24.0f};
+    float stand_org[3] = {120.0f, 200.0f, 24.0f};
+    float gib_org[3] = {0.0f, -200.0f, 24.0f};
+    float blast_pos[3] = {96.0f, -200.0f, 16.0f};
+    float run_pos[3] = {0.0f, 0.0f, 0.0f}, stand_pos[3] = {0.0f, 0.0f, 0.0f};
+    float synth_pos[3] = {0.0f, 0.0f, 0.0f};
+    int synth_first_frame = -1, synth_frame_early = -1, synth_frame_mid = -1;
+    int i, step;
+
+    if (!load_test_mdx_set()) {
+        printf("ragdoll_plugin_test: skipping sv_fps 40 test (male_thug MDX not found)\n");
+        return;
+    }
+    g_mdx_loaded = 1;
+
+    g_client_active = 1;
+    g_mock_fs_mode = MOCK_FS_NONE;
+    g_now = 100.0;
+    g_sframe = 4000;
+    g_mesh_bad_verts = 0;
+    g_mesh_bad_norms = 0;
+    g_mesh_override_count = 0;
+
+    api->disconnect();
+    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->client_map("sv_fps_40_test");
+    api->set_clientinfo_models(-1, "male_thug", NULL);
+    for (i = 0; i < 8; ++i)
+        api->set_clientinfo_models(i, "male_thug", NULL);
+
+    /* Warm up 16 ticks at sv_fps 40 (0.025s per tick, starting at tick 4000 / t=100.0s):
+     * Player 2 & Player 3 run at 300 u/s (+7.5u/tick); Player 5 stands still at x=120. */
+    for (i = 0; i < 16; ++i) {
+        g_now = 100.0 + (double)i * 0.025;
+        g_sframe = 4000 + i;
+        run_org[0] = (float)i * 7.5f;
+        gib_org[0] = (float)i * 7.5f;
+        api->scene_clear();
+        g_render_ent_count = 0;
+        api->begin_snapshot((uint32_t)g_sframe, g_now);
+        api->observe_entity(2u, 1, 32, 255, 1, 0, 10, run_org, run_org[2], angles, 0.0f, inv0, mnames);
+        api->observe_entity(3u, 1, 32, 255, 2, 0, 10, gib_org, gib_org[2], angles, 0.0f, inv0, mnames);
+        api->observe_entity(5u, 1, 32, 255, 4, 0, 0, stand_org, stand_org[2], angles, 0.0f, inv0, mnames);
+        api->end_snapshot();
+    }
+
+    /* Tick 4016 (t=100.400s): Player 2 & Player 5 die into death1 (231); Player 3 gibs via explosion into synth_corpse. */
+    g_now = 100.400;
+    g_sframe = 4016;
+    run_org[0] = 120.0f;
+    gib_org[0] = 120.0f;
+    api->explosion(2, blast_pos, 32);
+    api->queue_gib(gib_org, angles, 8, 0, 0, 1.0f);
+
+    api->scene_clear();
+    g_render_ent_count = 0;
+    api->begin_snapshot((uint32_t)g_sframe, g_now);
+    api->observe_entity(2u, 1, 32, 255, 1, 0, 231, run_org, run_org[2], angles, 0.0f, inv0, mnames);
+    api->observe_entity(5u, 1, 32, 255, 4, 0, 231, stand_org, stand_org[2], angles, 0.0f, inv0, mnames);
+    api->flush_impacts();
+    bind_player_parts(api, 2u, run_org, angles, 231);
+    bind_player_parts(api, 5u, stand_org, angles, 231);
+    api->emit_synthetic_corpses();
+    if (g_render_ent_count >= 7)
+        synth_first_frame = g_render_ents[6].frame;
+    api->end_snapshot();
+    api->before_render(g_now, g_render_ents, g_render_ent_count);
+
+    check(synth_first_frame >= 231 && synth_first_frame <= 385,
+        "sv_fps 40 gibbed player spawns synthetic corpse on valid death clip");
+
+    /* Step 1.2s at 60 FPS on sv_fps 40 (48 server ticks, death frames held 4 ticks each = 10 Hz) */
+    for (step = 1; step <= 72; ++step) {
+        double dt_since_death = (double)step * (1.0 / 60.0);
+        int df;
+        g_now = 100.400 + dt_since_death;
+        g_sframe = 4016 + (int)floor(dt_since_death / 0.025 + 1e-9);
+        df = 231 + (g_sframe - 4016) / 4;
+        if (df > 249)
+            df = 249;
+
+        api->scene_clear();
+        g_render_ent_count = 0;
+        api->begin_snapshot((uint32_t)g_sframe, g_now);
+        api->observe_entity(2u, 1, 32, 255, 1, 0, df, run_org, run_org[2], angles, 0.0f, inv0, mnames);
+        api->observe_entity(5u, 1, 32, 255, 4, 0, df, stand_org, stand_org[2], angles, 0.0f, inv0, mnames);
+        bind_player_parts(api, 2u, run_org, angles, df);
+        bind_player_parts(api, 5u, stand_org, angles, df);
+        api->emit_synthetic_corpses();
+        if (g_render_ent_count >= 7) {
+            if (step == 3) /* age = 0.050s (2 server ticks at 40 Hz): must still be first_frame */
+                synth_frame_early = g_render_ents[6].frame;
+            if (step == 33) /* age = 0.550s (22 server ticks at 40 Hz): must be first_frame + 5, not +22 */
+                synth_frame_mid = g_render_ents[6].frame;
+        }
+        api->end_snapshot();
+        api->before_render(g_now, g_render_ents, g_render_ent_count);
+    }
+
+    check(synth_frame_early == synth_first_frame,
+        "sv_fps 40 synthetic corpse holds first_frame at age=0.05s (+2 ticks)");
+    check(synth_frame_mid == synth_first_frame + 5,
+        "sv_fps 40 synthetic corpse advances at real 10 Hz (+5 frames at age=0.55s, not +22)");
+
+    check(api->actor_position(2u, run_pos) == 1 && api->actor_position(5u, stand_pos) == 1,
+        "sv_fps 40 running and standing ragdoll torso positions readable");
+    check((run_pos[0] - run_org[0]) - (stand_pos[0] - stand_org[0]) > 20.0f,
+        "sv_fps 40 running player ragdoll inherits full forward momentum over standing baseline");
+
+    g_pmove_origin[0] = gib_org[0];
+    g_pmove_origin[1] = gib_org[1];
+    g_pmove_origin[2] = gib_org[2] + 12.0f;
+    check(api->actor_position(3u, synth_pos) == 1,
+        "sv_fps 40 synthetic corpse live torso readable via actor_position");
+    check(isfinite(synth_pos[0]) && isfinite(synth_pos[1]) && isfinite(synth_pos[2]) &&
+          synth_pos[0] > gib_org[0] + 20.0f,
+        "sv_fps 40 synthetic corpse launches cleanly with real-time animation (not stuck at cur_tick*0.1)");
+    check(g_mesh_override_count > 0 && g_mesh_bad_verts == 0 && g_mesh_bad_norms == 0,
+        "sv_fps 40 plugin mesh overrides valid with zero NaN/bad normals");
+
+    printf("ragdoll_plugin_test: sv_fps 40 end-to-end checks passed (run_dx=%.1f stand_dx=%.1f synth_f=%d->%d->%d)\n",
+        run_pos[0] - run_org[0], stand_pos[0] - stand_org[0],
+        synth_first_frame, synth_frame_early, synth_frame_mid);
+
+    free_test_mdx_set();
+    api->detach_renderer();
+    g_client_active = 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *dll_path = (argc > 1 && argv[1][0]) ? argv[1] : "build-opt\\ragdoll.dll";
@@ -1764,6 +1902,7 @@ int main(int argc, char **argv)
         run_fredz_and_hd_compat_tests(api);
         run_crash_vip_plugin_tests(api);
         run_xmas_plugin_tests(api);
+        run_sv_fps_40_plugin_tests(api);
         api->disconnect();
         api->shutdown();
     }

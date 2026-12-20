@@ -573,6 +573,14 @@ static void park_detached_corpse(rd_mp_tracker *t, rd_mp_slot_state *s, double n
     t->detached[empty].expire_time = now + 12.0;
     t->detached[empty].frame = s->frame;
     t->detached[empty].scale = s->scale;
+    t->detached[empty].anim_tick = s->anim_tick;
+    t->detached[empty].anim_frame = s->anim_frame;
+    t->detached[empty].anim_prev_frame = s->anim_prev_frame;
+    t->detached[empty].anim_frame_time = s->anim_frame_time;
+    t->detached[empty].anim_last_dt = s->anim_last_dt;
+    t->detached[empty].anim_period = s->anim_period;
+    t->detached[empty].anim_end_time = s->anim_end_time;
+    t->detached[empty].anim_avail_time = s->anim_avail_time;
     memcpy(t->detached[empty].model_names, s->model_names, sizeof s->model_names);
     memcpy(t->detached[empty].invisible_objects, s->invisible_objects, sizeof s->invisible_objects);
     memcpy(t->detached[empty].client_invisible, s->client_invisible, sizeof s->client_invisible);
@@ -680,9 +688,18 @@ static int claim_detached_corpse(rd_mp_tracker *t, int skinnum, const float orig
     memcpy(dst->launch_velocity, t->detached[best].launch_velocity, sizeof dst->launch_velocity);
     dst->start_z = origin[2];
     dst->last_z = origin[2];
+    dst->last_z_time = t->now;
     dst->sink_base_z = origin[2];
     dst->small_drop_count = 0;
     dst->sinking = 0;
+    dst->anim_tick = t->detached[best].anim_tick;
+    dst->anim_frame = t->detached[best].anim_frame;
+    dst->anim_prev_frame = t->detached[best].anim_prev_frame;
+    dst->anim_frame_time = t->detached[best].anim_frame_time;
+    dst->anim_last_dt = t->detached[best].anim_last_dt;
+    dst->anim_period = t->detached[best].anim_period;
+    dst->anim_end_time = t->detached[best].anim_end_time;
+    dst->anim_avail_time = t->detached[best].anim_avail_time;
     dst->impact_valid = t->detached[best].impact_valid;
     dst->impact_death_tick = t->detached[best].impact_death_tick;
     memcpy(dst->impact_point, t->detached[best].impact_point, sizeof dst->impact_point);
@@ -749,9 +766,18 @@ static int claim_active_player_corpse(rd_mp_tracker *t, int max_clients, int ski
         memcpy(dst->launch_velocity, p->launch_velocity, sizeof dst->launch_velocity);
         dst->start_z = origin[2];
         dst->last_z = origin[2];
+        dst->last_z_time = t->now;
         dst->sink_base_z = origin[2];
         dst->small_drop_count = 0;
         dst->sinking = 0;
+        dst->anim_tick = p->anim_tick;
+        dst->anim_frame = p->anim_frame;
+        dst->anim_prev_frame = p->anim_prev_frame;
+        dst->anim_frame_time = p->anim_frame_time;
+        dst->anim_last_dt = p->anim_last_dt;
+        dst->anim_period = p->anim_period;
+        dst->anim_end_time = p->anim_end_time;
+        dst->anim_avail_time = p->anim_avail_time;
         dst->impact_valid = p->impact_valid;
         dst->impact_death_tick = p->impact_death_tick;
         memcpy(dst->impact_point, p->impact_point, sizeof dst->impact_point);
@@ -786,6 +812,7 @@ void rd_mp_tracker_init(rd_mp_tracker *t, uint32_t epoch)
     t->epoch = epoch ? epoch : 1u;
     t->next_generation = 1u;
     t->packet_seq = 1u;
+    t->tick_interval = 0.1;
     t->slot_capacity = 512u;
     t->slots = (rd_mp_slot_state *)calloc(t->slot_capacity, sizeof *t->slots);
 }
@@ -833,6 +860,7 @@ void rd_mp_tracker_reset(rd_mp_tracker *t, uint32_t epoch)
     t->epoch = epoch ? epoch : 1u;
     t->next_generation = 1u;
     t->packet_seq = 1u;
+    t->tick_interval = 0.1;
 }
 
 void rd_mp_tracker_set_weapon_kick(rd_mp_tracker *t, rd_mp_weapon_kick_fn fn, void *ctx)
@@ -951,11 +979,97 @@ static rd_mp_slot_state *ensure_slot(rd_mp_tracker *t, uint32_t slot_num)
     return t->slots + slot_num;
 }
 
+double rd_mp_tick_interval(const rd_mp_tracker *t)
+{
+    if (!t || !(t->tick_interval >= 0.005 && t->tick_interval <= 0.25))
+        return 0.1;
+    return t->tick_interval;
+}
+
+int rd_mp_slot_motion_timing(const rd_mp_tracker *t, uint32_t slot_num,
+    double *out_end, double *out_duration, double *out_available)
+{
+    const rd_mp_slot_state *s;
+    if (!t || !t->slots || slot_num >= t->slot_capacity)
+        return 0;
+    s = &t->slots[slot_num];
+    if (!s->active || !s->has_actor)
+        return 0;
+    if (out_end)
+        *out_end = s->anim_end_time;
+    if (out_duration)
+        *out_duration = (s->anim_period >= 0.005 && s->anim_period <= 1.0) ? s->anim_period : 0.1;
+    if (out_available)
+        *out_available = s->anim_avail_time;
+    return 1;
+}
+
+static void update_tick_interval(rd_mp_tracker *t, uint32_t server_tick, double now)
+{
+    uint32_t idx;
+    if (!t || server_tick == 0u)
+        return;
+    if (t->tick_hist_count > 0u) {
+        uint32_t last_idx = (t->tick_hist_head + t->tick_hist_count - 1u) % RD_MP_TICK_HIST_CAP;
+        const rd_mp_tick_sample *last = &t->tick_hist[last_idx];
+        if (server_tick == last->tick)
+            return;
+        if (server_tick < last->tick || now <= last->time ||
+            now - last->time > 2.0 || server_tick - last->tick > 200u) {
+            t->tick_hist_head = 0u;
+            t->tick_hist_count = 1u;
+            t->tick_hist[0].tick = server_tick;
+            t->tick_hist[0].time = now;
+            return;
+        }
+    }
+    if (t->tick_hist_count < RD_MP_TICK_HIST_CAP) {
+        idx = (t->tick_hist_head + t->tick_hist_count) % RD_MP_TICK_HIST_CAP;
+        t->tick_hist_count++;
+    } else {
+        idx = t->tick_hist_head;
+        t->tick_hist_head = (t->tick_hist_head + 1u) % RD_MP_TICK_HIST_CAP;
+    }
+    t->tick_hist[idx].tick = server_tick;
+    t->tick_hist[idx].time = now;
+
+    if (t->tick_hist_count >= 2u) {
+        if (t->tick_hist_count >= 6u) {
+            uint32_t r0_idx = (t->tick_hist_head + t->tick_hist_count - 5u) % RD_MP_TICK_HIST_CAP;
+            const rd_mp_tick_sample *r0 = &t->tick_hist[r0_idx];
+            const rd_mp_tick_sample *rn = &t->tick_hist[idx];
+            if (rn->tick > r0->tick && rn->time > r0->time + 1e-4) {
+                double recent = (rn->time - r0->time) / (double)(rn->tick - r0->tick);
+                double cur = rd_mp_tick_interval(t);
+                if (recent >= 0.005 && recent <= 0.25 && fabs(recent - cur) > 0.35 * cur) {
+                    t->tick_hist_head = r0_idx;
+                    t->tick_hist_count = 5u;
+                }
+            }
+        }
+        {
+            uint32_t skip = (t->tick_hist_count >= 3u && t->tick_hist_count < RD_MP_TICK_HIST_CAP) ? 1u : 0u;
+            uint32_t first_idx = (t->tick_hist_head + skip) % RD_MP_TICK_HIST_CAP;
+            const rd_mp_tick_sample *first = &t->tick_hist[first_idx];
+            const rd_mp_tick_sample *last = &t->tick_hist[idx];
+            if (last->tick > first->tick && last->time > first->time + 1e-4) {
+                double est = (last->time - first->time) / (double)(last->tick - first->tick);
+                if (est < 0.005)
+                    est = 0.005;
+                if (est > 0.25)
+                    est = 0.25;
+                t->tick_interval = est;
+            }
+        }
+    }
+}
+
 void rd_mp_begin_snapshot(rd_mp_tracker *t, uint32_t server_tick, double now)
 {
     uint32_t i;
     if (!t)
         return;
+    update_tick_interval(t, server_tick, now);
     t->server_tick = server_tick;
     t->now = now;
     t->in_snapshot = 1;
@@ -980,10 +1094,11 @@ void rd_mp_observe_alive_info(rd_mp_tracker *t, uint32_t slot_num, int skinnum,
         memset(s->limb_damage, 0, sizeof s->limb_damage);
     }
     if (s->active && t->server_tick != s->prev_tick) {
-        double dt = 0.1;
+        double tick_sec = rd_mp_tick_interval(t);
+        double dt = tick_sec;
         if (t->server_tick > s->prev_tick) {
-            dt = 0.1 * (double)(t->server_tick - s->prev_tick);
-            if (dt < 0.05) dt = 0.05;
+            dt = tick_sec * (double)(t->server_tick - s->prev_tick);
+            if (dt < 0.005) dt = 0.005;
             if (dt > 0.5) dt = 0.5;
         }
         if (vec3_dist(origin, s->origin) < 256.0f) {
@@ -1153,11 +1268,14 @@ int rd_mp_observe_entity(
     uint32_t found_rig = 0;
     int in_death = 0, prev_in_death = 0, i;
     int just_died = 0, claimed = 0, new_tick = 0, slot_reused = 0;
+    double tick_sec, obs_dt;
 
     if (out_has_ragdoll)
         *out_has_ragdoll = 0;
     if (!t || !r || !origin || !angles || !model_names || !model_names[0] || !model_names[1] || !model_names[2])
         return 0;
+    tick_sec = rd_mp_tick_interval(t);
+    obs_dt = tick_sec;
     if (out_binding)
         memset(out_binding, 0, sizeof *out_binding);
     if (out_event)
@@ -1245,10 +1363,19 @@ int rd_mp_observe_entity(
             memset(s->limb_damage, 0, sizeof s->limb_damage);
             s->start_z = origin[2];
             s->last_z = origin[2];
+            s->last_z_time = t->now;
             s->sink_base_z = origin[2];
             s->small_drop_count = 0;
+            s->anim_tick = (t->server_tick > 0u) ? t->server_tick : 1u;
+            s->anim_frame = frame;
+            s->anim_prev_frame = frame;
+            s->anim_frame_time = t->now;
+            s->anim_last_dt = 0.1;
+            s->anim_period = 0.1;
+            s->anim_avail_time = t->now;
+            s->anim_end_time = t->now;
             s->impact_valid = 0;
-            s->impact_death_tick = t->server_tick;
+            s->impact_death_tick = s->anim_tick;
             memset(s->impact_point, 0, sizeof s->impact_point);
             memset(s->impact_direction, 0, sizeof s->impact_direction);
             s->impact_kick = 0.0f;
@@ -1597,16 +1724,17 @@ int rd_mp_observe_entity(
         }
     }
 
-    /* Update velocity estimate from prior 10 Hz server tick before overwriting origin */
+    /* Update velocity estimate from server tick interval before overwriting origin */
     if (s->active && new_tick) {
-        double dt = 0.1;
+        double dt = tick_sec;
         if (t->server_tick > s->prev_tick) {
-            dt = 0.1 * (double)(t->server_tick - s->prev_tick);
-            if (dt < 0.05)
-                dt = 0.05;
+            dt = tick_sec * (double)(t->server_tick - s->prev_tick);
+            if (dt < 0.005)
+                dt = 0.005;
             if (dt > 0.5)
                 dt = 0.5;
         }
+        obs_dt = dt;
         if (vec3_dist(origin, s->origin) < 256.0f && !s->has_actor) {
             for (i = 0; i < 3; ++i)
                 s->velocity[i] = (float)((origin[i] - s->origin[i]) / dt);
@@ -1658,25 +1786,39 @@ int rd_mp_observe_entity(
         if (!s->sinking && new_tick) {
             uint32_t tick_delta = (s->prev_tick > 0u && t->server_tick > s->prev_tick)
                 ? (t->server_tick - s->prev_tick) : 1u;
+            double tick_dt = tick_sec * (double)tick_delta;
+            double drop_dt = (s->small_drop_count > 0 && s->last_z_time > 0.0 && t->now > s->last_z_time)
+                ? (t->now - s->last_z_time) : (tick_dt > 0.1 ? tick_dt : 0.1);
+            if (drop_dt < tick_dt)
+                drop_dt = tick_dt;
             if (origin[2] < s->last_z) {
                 float step_drop = s->last_z - origin[2];
-                if (tick_delta <= 8u &&
+                float max_drop = (float)(16.0 * drop_dt);
+                if (max_drop < 0.35f)
+                    max_drop = 0.35f;
+                if (drop_dt <= 0.85 &&
                     step_drop >= 0.125f &&
-                    step_drop <= 1.5f * (float)tick_delta) {
+                    step_drop <= max_drop) {
+                    int eq_steps = (int)(drop_dt / 0.1 + 0.25);
+                    if (eq_steps < 1)
+                        eq_steps = 1;
+                    if (eq_steps > 4)
+                        eq_steps = 4;
                     if (s->small_drop_count == 0)
                         s->sink_base_z = s->last_z;
-                    s->small_drop_count += (tick_delta <= 4u && step_drop >= 0.25f * (float)tick_delta)
-                        ? (int)tick_delta : 1;
+                    s->small_drop_count += (step_drop >= 0.25f * (float)eq_steps) ? eq_steps : 1;
                     if (s->small_drop_count >= 2) {
                         s->sinking = 1;
                         s->sink_base_z = render_z;
                     }
-                } else if (tick_delta > 8u || step_drop > 1.5f * (float)tick_delta) {
+                } else if (drop_dt > 0.85 || step_drop > max_drop) {
                     s->small_drop_count = 0;
                     s->start_z = origin[2];
                 }
+                s->last_z_time = t->now;
             } else if (origin[2] > s->last_z + 0.1f) {
                 s->small_drop_count = 0;
+                s->last_z_time = t->now;
             }
             s->last_z = origin[2];
         }
@@ -1693,12 +1835,14 @@ int rd_mp_observe_entity(
             memcpy(s->death_origin, origin, sizeof s->death_origin);
         if (just_died) {
             memcpy(s->motion_origin, origin, sizeof s->motion_origin);
-            if (!s->impact_valid) {
+            if (!s->impact_valid || vec3_dist(origin, s->prev_origin) >= 256.0f) {
                 /* Keep snapshot_velocity consistent with clamped launch_velocity when no impact matched. */
                 for (i = 0; i < 3; ++i)
                     s->motion_prev_origin[i] = origin[i] - s->launch_velocity[i] * 0.1f;
             } else {
-                memcpy(s->motion_prev_origin, s->prev_origin, sizeof s->motion_prev_origin);
+                float scale_10hz = (float)(0.1 / obs_dt);
+                for (i = 0; i < 3; ++i)
+                    s->motion_prev_origin[i] = origin[i] - (origin[i] - s->prev_origin[i]) * scale_10hz;
             }
             memcpy(s->motion_angles, angles, sizeof s->motion_angles);
             /* player_die() zeroes pitch/roll and snaps yaw via LookAtKiller() in 1 tick;
@@ -1709,6 +1853,48 @@ int rd_mp_observe_entity(
             memcpy(s->motion_prev_origin, s->locked_origin, sizeof s->motion_prev_origin);
             memcpy(s->motion_angles, s->locked_angles, sizeof s->motion_angles);
             memcpy(s->motion_prev_angles, s->locked_angles, sizeof s->motion_prev_angles);
+            if (s->anim_tick == 0u ||
+                (asset && clip && (!rd_runtime_clip_pose(asset, clip, s->anim_frame) ||
+                                   !rd_runtime_clip_pose(asset, clip, s->anim_prev_frame)))) {
+                s->anim_tick = (t->server_tick > 0u) ? t->server_tick : 1u;
+                s->anim_frame = frame;
+                s->anim_prev_frame = frame;
+                s->anim_frame_time = t->now;
+                s->anim_last_dt = 0.1;
+                s->anim_period = 0.1;
+                s->anim_avail_time = t->now;
+                s->anim_end_time = t->now;
+            } else if (frame != s->anim_frame) {
+                double frame_dt = t->now - s->anim_frame_time;
+                double period = 0.1;
+                double start_t = t->now;
+                if (tick_sec >= 0.095) {
+                    period = tick_sec;
+                } else if (frame_dt >= 0.01 && frame_dt < 0.09 &&
+                           s->anim_last_dt >= 0.01 && s->anim_last_dt < 0.09) {
+                    period = frame_dt;
+                } else {
+                    period = 0.1;
+                }
+                if (period < 0.01)
+                    period = 0.01;
+                if (period > 0.25)
+                    period = 0.25;
+                if (s->anim_end_time > start_t && (s->anim_end_time - start_t) <= 0.035 &&
+                    fabs(period - s->anim_period) <= 0.02) {
+                    start_t = s->anim_end_time;
+                }
+                s->anim_prev_frame = s->anim_frame;
+                s->anim_frame = frame;
+                s->anim_tick++;
+                if (s->anim_tick == 0u)
+                    s->anim_tick = 1u;
+                s->anim_last_dt = (frame_dt > 0.001 && frame_dt < 2.0) ? frame_dt : 0.1;
+                s->anim_frame_time = t->now;
+                s->anim_period = period;
+                s->anim_avail_time = t->now;
+                s->anim_end_time = start_t + period;
+            }
         }
         if (out_has_ragdoll)
             *out_has_ragdoll = 1;
@@ -1716,10 +1902,10 @@ int rd_mp_observe_entity(
             out_binding->key = s->key;
             out_binding->part = 0;
             out_binding->motion.valid = 1u;
-            out_binding->motion.tick = t->server_tick > 0 ? t->server_tick : 1u;
+            out_binding->motion.tick = (s->anim_tick > 0u) ? s->anim_tick : 1u;
             out_binding->motion.previous_tick = out_binding->motion.tick - 1u;
-            out_binding->motion.frame = frame;
-            out_binding->motion.previous_frame = (claimed || just_died) ? frame : s->prev_frame;
+            out_binding->motion.frame = s->anim_frame;
+            out_binding->motion.previous_frame = s->anim_prev_frame;
             memcpy(out_binding->motion.origin, s->motion_origin, sizeof out_binding->motion.origin);
             memcpy(out_binding->motion.previous_origin, s->motion_prev_origin, sizeof out_binding->motion.previous_origin);
             memcpy(out_binding->motion.angles, s->motion_angles, sizeof out_binding->motion.angles);
@@ -1734,7 +1920,7 @@ int rd_mp_observe_entity(
             out_event->key = s->key;
             out_event->rig = s->rig;
             out_event->clip = s->clip;
-            out_event->server_tick = s->impact_valid ? s->impact_death_tick : t->server_tick;
+            out_event->server_tick = s->impact_valid ? s->impact_death_tick : ((s->anim_tick > 0u) ? s->anim_tick : 1u);
             out_event->sequence = s->death_sequence ? s->death_sequence : 1u;
             for (i = 0; i < 3; ++i) {
                 out_event->invisible_objects[i] = s->invisible_objects[i];
@@ -1826,6 +2012,7 @@ static int find_live_hit_slot(const rd_mp_tracker *t, const float pos[3], double
         const rd_mp_slot_state *s = &t->slots[i];
         float dt, d, cand;
         float vcenter[3], eorg[3], evcenter[3], norg[3], nvcenter[3];
+        float next_dt = (float)rd_mp_tick_interval(t);
         if (!s->active || s->has_actor || fabs(now - s->last_seen_time) > 0.35)
             continue;
         dt = (float)(now - s->last_seen_time);
@@ -1840,9 +2027,9 @@ static int find_live_hit_slot(const rd_mp_tracker *t, const float pos[3], double
         evcenter[0] = eorg[0];
         evcenter[1] = eorg[1];
         evcenter[2] = eorg[2] + 18.0f;
-        norg[0] = s->origin[0] + s->velocity[0] * 0.1f;
-        norg[1] = s->origin[1] + s->velocity[1] * 0.1f;
-        norg[2] = s->origin[2] + s->velocity[2] * 0.1f;
+        norg[0] = s->origin[0] + s->velocity[0] * next_dt;
+        norg[1] = s->origin[1] + s->velocity[1] * next_dt;
+        norg[2] = s->origin[2] + s->velocity[2] * next_dt;
         nvcenter[0] = norg[0];
         nvcenter[1] = norg[1];
         nvcenter[2] = norg[2] + 18.0f;

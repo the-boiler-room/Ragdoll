@@ -4877,6 +4877,356 @@ static void test_xmas_models_and_fades(void)
     }
 }
 
+static void test_sv_fps_40_timing_and_velocity(void)
+{
+    const char *mnames[3] = {"players/male_thug/head.mdx", "players/male_thug/legs.mdx", "players/male_thug/body.mdx"};
+    test_mdx_t mdx[3];
+    uint32_t inv0[3] = {0u, 0u, 0u};
+
+    CHECK(load_mdx(mnames[0], &mdx[0]) && load_mdx(mnames[1], &mdx[1]) && load_mdx(mnames[2], &mdx[2]),
+        "loaded male_thug MDX for sv_fps 40 regression tests");
+
+    /* 1. Tick-interval detection at sv_fps 40 (60 FPS render jitter + mid-session 10Hz -> 40Hz switch) */
+    {
+        rd_mp_tracker t;
+        int i;
+        double now = 10.0;
+        uint32_t tk = 100u;
+
+        rd_mp_tracker_init(&t, 1u);
+        /* Start at 10 Hz for 8 ticks */
+        for (i = 0; i < 8; ++i) {
+            rd_mp_begin_snapshot(&t, tk + (uint32_t)i, now + (double)i * 0.1);
+            rd_mp_end_snapshot(&t, NULL, now + (double)i * 0.1);
+        }
+        CHECK(fabs(rd_mp_tick_interval(&t) - 0.1) < 0.005,
+            "10 Hz baseline estimates ~0.100s tick interval");
+
+        /* Mid-session switch to sv_fps 40 rendered at 60 FPS (quantized arrival times) */
+        now = 10.8;
+        tk = 108u;
+        for (i = 1; i <= 48; ++i) {
+            double rt = now + (double)i * (1.0 / 60.0);
+            uint32_t st = tk + (uint32_t)floor(((double)i * (1.0 / 60.0)) / 0.025 + 1e-9);
+            rd_mp_begin_snapshot(&t, st, rt);
+            rd_mp_end_snapshot(&t, NULL, rt);
+        }
+        CHECK(fabs(rd_mp_tick_interval(&t) - 0.025) < 0.0025,
+            "mid-session switch to sv_fps 40 at 60 FPS converges to ~0.025s tick interval");
+        rd_mp_tracker_destroy(&t);
+    }
+
+    /* 2. Living velocity estimation at sv_fps 40 (observe_entity + observe_alive_info at 300 u/s) */
+    {
+        rd_runtime *r = create_test_runtime(100.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, i;
+        float org2[3] = {0.0f, 0.0f, 24.0f};
+        float org3[3] = {0.0f, 100.0f, 24.0f};
+        float ang[3] = {0.0f, 0.0f, 0.0f};
+
+        rd_mp_tracker_init(&t, 1u);
+        for (i = 0; i < 16; ++i) {
+            double now = 100.0 + (double)i * 0.025;
+            uint32_t tk = 4000u + (uint32_t)i;
+            org2[0] = (float)i * 7.5f; /* 300 u/s */
+            org3[0] = (float)i * 7.5f; /* 300 u/s */
+            rd_mp_begin_snapshot(&t, tk, now);
+            rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 10, org2, org2[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_observe_alive_info(&t, 3u, 2, org3, ang, 0.0f, mnames, now);
+            rd_mp_end_snapshot(&t, r, now);
+        }
+        CHECK(fabsf(t.slots[2].velocity[0] - 300.0f) < 12.0f,
+            "sv_fps 40 observe_entity estimates full 300 u/s running velocity (not 75 u/s)");
+        CHECK(fabsf(t.slots[3].velocity[0] - 300.0f) < 12.0f &&
+              fabsf(t.slots[3].alive_velocity[0] - 300.0f) < 12.0f,
+            "sv_fps 40 observe_alive_info estimates full 300 u/s running velocity");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 3. Side-by-side sv_fps 10 vs sv_fps 40 (with 10Hz framehold) running-player death1 + delayed capture */
+    {
+        rd_runtime *r10 = create_test_runtime(20.0);
+        rd_runtime *r40 = create_test_runtime(20.0);
+        rd_mp_tracker t10, t40;
+        rd_scene_binding b10, b40;
+        rd_death_event ev10, ev40;
+        rd_entity_key k10, k40;
+        int has10 = 0, has40 = 0, i, step;
+        uint32_t rf10 = 1u, rf40 = 1u;
+        float ang[3] = {0.0f, 0.0f, 0.0f};
+        float pos10_mid[3], pos40_mid[3], pos10_late[3], pos40_late[3], pos10_end[3], pos40_end[3];
+        uint32_t anim_ticks_40 = 0u, last_anim_tick_40 = 0u;
+
+        rd_mp_tracker_init(&t10, 1u);
+        rd_mp_tracker_init(&t40, 1u);
+
+        /* Run alive for 0.4s at 300 u/s on both servers (reaching x=120 at t=20.4s) */
+        for (i = 0; i < 4; ++i) {
+            float org[3] = {(float)i * 30.0f, 0.0f, 24.0f};
+            double now = 20.0 + (double)i * 0.1;
+            rd_mp_begin_snapshot(&t10, 200u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t10, r10, 2u, 1, 32, 255, 1, 0, 10, org, org[2], ang, 0.0f,
+                inv0, mnames, &b10, &ev10, &has10);
+            rd_mp_end_snapshot(&t10, r10, now);
+        }
+        for (i = 0; i < 16; ++i) {
+            float org[3] = {(float)i * 7.5f, 0.0f, 24.0f};
+            double now = 20.0 + (double)i * 0.025;
+            rd_mp_begin_snapshot(&t40, 800u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t40, r40, 2u, 1, 32, 255, 1, 0, 10, org, org[2], ang, 0.0f,
+                inv0, mnames, &b40, &ev40, &has40);
+            rd_mp_end_snapshot(&t40, r40, now);
+        }
+
+        /* Death at t=20.4s, x=120, frame 231 (death1, fadestart=1.1s) */
+        {
+            float dorg[3] = {120.0f, 0.0f, 24.0f};
+            rd_mp_begin_snapshot(&t10, 204u, 20.4);
+            rd_mp_observe_entity(&t10, r10, 2u, 1, 32, 255, 1, 0, 231, dorg, dorg[2], ang, 0.0f,
+                inv0, mnames, &b10, &ev10, &has10);
+            CHECK(has10 == 1 && spawn_from_binding(r10, &b10, &ev10, mnames, mdx, 231), "spawned sv_fps 10 actor");
+            rd_runtime_release_horizontal(r10, &ev10.key);
+            k10 = b10.key;
+            rd_mp_end_snapshot(&t10, r10, 20.4);
+
+            rd_mp_begin_snapshot(&t40, 816u, 20.4);
+            rd_mp_observe_entity(&t40, r40, 2u, 1, 32, 255, 1, 0, 231, dorg, dorg[2], ang, 0.0f,
+                inv0, mnames, &b40, &ev40, &has40);
+            CHECK(has40 == 1 && spawn_from_binding(r40, &b40, &ev40, mnames, mdx, 231), "spawned sv_fps 40 actor");
+            rd_runtime_release_horizontal(r40, &ev40.key);
+            k40 = b40.key;
+            last_anim_tick_40 = b40.motion.tick;
+            rd_mp_end_snapshot(&t40, r40, 20.4);
+        }
+
+        /* Step 2.2s at 60 FPS: sv_fps 10 updates every 6 render frames, sv_fps 40 every 0.025s with 10Hz framehold */
+        for (step = 1; step <= 132; ++step) {
+            double now = 20.4 + (double)step * (1.0 / 60.0);
+            float dorg[3] = {120.0f, 0.0f, 24.0f};
+            uint32_t tk10 = 204u + (uint32_t)(step / 6);
+            uint32_t tk40 = 816u + (uint32_t)floor(((double)step * (1.0 / 60.0)) / 0.025 + 1e-9);
+            int f10 = 231 + (step / 6);
+            int f40 = 231 + (int)((tk40 - 816u) / 4u);
+            double a_end, a_dur, a_avail;
+            if (f10 > 249) f10 = 249;
+            if (f40 > 249) f40 = 249;
+
+            rd_mp_begin_snapshot(&t10, tk10, now);
+            rd_mp_observe_entity(&t10, r10, 2u, 1, 32, 255, 1, 0, f10, dorg, dorg[2], ang, 0.0f,
+                inv0, mnames, &b10, &ev10, &has10);
+            if (has10 && rd_mp_slot_motion_timing(&t10, 2u, &a_end, &a_dur, &a_avail))
+                rd_runtime_schedule_animation_motion_span(r10, &b10.key, &b10.motion, a_end, a_dur, a_avail);
+            rd_mp_end_snapshot(&t10, r10, now);
+            rd_runtime_frame(r10, now, ++rf10);
+
+            rd_mp_begin_snapshot(&t40, tk40, now);
+            rd_mp_observe_entity(&t40, r40, 2u, 1, 32, 255, 1, 0, f40, dorg, dorg[2], ang, 0.0f,
+                inv0, mnames, &b40, &ev40, &has40);
+            if (has40 && rd_mp_slot_motion_timing(&t40, 2u, &a_end, &a_dur, &a_avail)) {
+                CHECK(fabs(a_dur - 0.1) < 0.015, "sv_fps 40 framehold retains 0.1s animation duration");
+                if (b40.motion.tick != last_anim_tick_40) {
+                    anim_ticks_40++;
+                    last_anim_tick_40 = b40.motion.tick;
+                }
+                rd_runtime_schedule_animation_motion_span(r40, &b40.key, &b40.motion, a_end, a_dur, a_avail);
+            }
+            rd_mp_end_snapshot(&t40, r40, now);
+            rd_runtime_frame(r40, now, ++rf40);
+
+            if (step == 30) {
+                CHECK(rd_runtime_torso_origin(r10, &k10, pos10_mid) == 1 &&
+                      rd_runtime_torso_origin(r40, &k40, pos40_mid) == 1,
+                    "readable torso origins at t=+0.5s");
+            } else if (step == 60) {
+                CHECK(rd_runtime_torso_origin(r10, &k10, pos10_late) == 1 &&
+                      rd_runtime_torso_origin(r40, &k40, pos40_late) == 1,
+                    "readable torso origins at t=+1.0s");
+            }
+        }
+        CHECK(rd_runtime_torso_origin(r10, &k10, pos10_end) == 1 &&
+              rd_runtime_torso_origin(r40, &k40, pos40_end) == 1,
+            "readable settled torso origins at t=+2.2s");
+        CHECK(anim_ticks_40 == 18u,
+            "sv_fps 40 framehold death1 schedules exactly 18 frame transitions (231..249), not 88");
+        {
+            float d_mid = sqrtf((pos10_mid[0] - pos40_mid[0]) * (pos10_mid[0] - pos40_mid[0]) +
+                                (pos10_mid[1] - pos40_mid[1]) * (pos10_mid[1] - pos40_mid[1]) +
+                                (pos10_mid[2] - pos40_mid[2]) * (pos10_mid[2] - pos40_mid[2]));
+            float d_late = sqrtf((pos10_late[0] - pos40_late[0]) * (pos10_late[0] - pos40_late[0]) +
+                                 (pos10_late[1] - pos40_late[1]) * (pos10_late[1] - pos40_late[1]) +
+                                 (pos10_late[2] - pos40_late[2]) * (pos10_late[2] - pos40_late[2]));
+            float d_end = sqrtf((pos10_end[0] - pos40_end[0]) * (pos10_end[0] - pos40_end[0]) +
+                                (pos10_end[1] - pos40_end[1]) * (pos10_end[1] - pos40_end[1]) +
+                                (pos10_end[2] - pos40_end[2]) * (pos10_end[2] - pos40_end[2]));
+            CHECK(pos40_end[0] > 145.0f,
+                "sv_fps 40 running ragdoll carries full forward momentum (dx > 25u)");
+            CHECK(d_mid < 4.0f && d_late < 5.0f && d_end < 6.0f,
+                "sv_fps 40 framehold trajectory matches sv_fps 10 during tracking and settle");
+        }
+
+        rd_mp_tracker_destroy(&t10);
+        rd_mp_tracker_destroy(&t40);
+        rd_runtime_destroy(r10);
+        rd_runtime_destroy(r40);
+    }
+
+    /* 4. Delayed capture 2 server ticks (50ms) after death on sv_fps 40 still applies lethal impulse */
+    {
+        rd_runtime *r = create_test_runtime(50.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        rd_runtime_impulse_stats imp;
+        int has_rd = 0, i;
+        float org[3] = {100.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        float muzzle_org[3] = {0.0f, 0.0f, 36.0f};
+        float hit_pos[3] = {100.0f, 0.0f, 40.0f};
+
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+        for (i = 0; i < 6; ++i) {
+            rd_mp_begin_snapshot(&t, 2000u + (uint32_t)i, 50.0 + (double)i * 0.025);
+            rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, 50.0 + (double)i * 0.025);
+        }
+        rd_mp_record_muzzle(&t, 1, muzzle_org, ang, 3, 0, 50.15);
+        rd_mp_bullet_impact(&t, r, hit_pos, NULL, 0, 50.0, 50.15);
+
+        /* Player dies at tick 2006 (t=50.15), not rendered until tick 2008 (t=50.20, 50ms later) */
+        for (i = 0; i < 3; ++i) {
+            rd_mp_begin_snapshot(&t, 2006u + (uint32_t)i, 50.15 + (double)i * 0.025);
+            rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            if (i == 2)
+                CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, mdx, 231),
+                    "sv_fps 40 delayed capture 2 ticks after death spawns cleanly");
+            rd_mp_end_snapshot(&t, r, 50.15 + (double)i * 0.025);
+        }
+        memset(&imp, 0, sizeof imp);
+        rd_runtime_impulses(r, &imp);
+        CHECK(imp.lethal >= 1u, "sv_fps 40 delayed capture (+2 server ticks = 50ms) still applies lethal impulse");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 5. Unpatched sv_fps 40 (no framehold: frame advances every 25ms) adapts duration to ~0.025s cleanly */
+    {
+        rd_runtime *r = create_test_runtime(60.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        rd_runtime_fault_stats faults;
+        int has_rd = 0, i;
+        uint32_t rf = 1u;
+        float org[3] = {100.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        double last_dur = 0.1;
+
+        rd_mp_tracker_init(&t, 1u);
+        for (i = 0; i < 6; ++i) {
+            rd_mp_begin_snapshot(&t, 2400u + (uint32_t)i, 60.0 + (double)i * 0.025);
+            rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, 60.0 + (double)i * 0.025);
+        }
+        for (i = 0; i <= 18; ++i) {
+            double now = 60.15 + (double)i * 0.025;
+            double a_end, a_dur, a_avail;
+            rd_mp_begin_snapshot(&t, 2406u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231 + i, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            if (i == 0) {
+                CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, mdx, 231),
+                    "spawned unpatched sv_fps 40 actor");
+            } else if (has_rd && rd_mp_slot_motion_timing(&t, 2u, &a_end, &a_dur, &a_avail)) {
+                last_dur = a_dur;
+                CHECK(rd_runtime_schedule_animation_motion_span(r, &b.key, &b.motion, a_end, a_dur, a_avail) == 1,
+                    "unpatched sv_fps 40 motion span scheduled cleanly");
+            }
+            rd_mp_end_snapshot(&t, r, now);
+            CHECK(rd_runtime_frame(r, now, ++rf) != 0, "unpatched sv_fps 40 frame step ok");
+        }
+        memset(&faults, 0, sizeof faults);
+        rd_runtime_read_faults(r, &faults);
+        CHECK(fabs(last_dur - 0.025) < 0.005 && faults.count == 0u,
+            "unpatched sv_fps 40 adapts motion duration to ~0.025s with zero faults");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 6. sv_fps 40 gravity fall must NOT false-trigger sinking; 10Hz-think sink after 5s rest MUST trigger */
+    {
+        rd_runtime *r = create_test_runtime(70.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, i;
+        float org[3] = {100.0f, 0.0f, 120.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        float fall_drops[4] = {0.50f, 1.00f, 1.50f, 2.00f};
+
+        rd_mp_tracker_init(&t, 1u);
+        for (i = 0; i < 6; ++i) {
+            rd_mp_begin_snapshot(&t, 2800u + (uint32_t)i, 70.0 + (double)i * 0.025);
+            rd_mp_end_snapshot(&t, r, 70.0 + (double)i * 0.025);
+        }
+        /* Spawn BodyQue corpse at z=120, then fall under gravity (800 u/s^2 at 40Hz) */
+        rd_mp_begin_snapshot(&t, 2806u, 70.15);
+        rd_mp_observe_entity(&t, r, 34u, 0, 32, 255, 1, 0, 249, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, mdx, 249), "spawned 40Hz ledge corpse");
+        rd_mp_end_snapshot(&t, r, 70.15);
+
+        for (i = 0; i < 4; ++i) {
+            double now = 70.175 + (double)i * 0.025;
+            org[2] -= fall_drops[i];
+            rd_mp_begin_snapshot(&t, 2807u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 34u, 0, 32, 255, 1, 0, 249, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, now);
+        }
+        CHECK(t.slots[34].sinking == 0,
+            "sv_fps 40 gravity-falling corpse does NOT false-trigger sinking");
+
+        /* Rest on ground for 5 seconds (200 ticks at 40 Hz), then BodySink drops -1.0u every 4 ticks */
+        for (i = 1; i <= 200; ++i) {
+            double now = 70.25 + (double)i * 0.025;
+            rd_mp_begin_snapshot(&t, 2810u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 34u, 0, 32, 255, 1, 0, 249, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, now);
+        }
+        CHECK(t.slots[34].sinking == 0, "resting corpse stays non-sinking across 5s");
+
+        for (i = 1; i <= 8; ++i) {
+            double now = 75.25 + (double)i * 0.025;
+            if ((i % 4) == 0)
+                org[2] -= 1.0f;
+            rd_mp_begin_snapshot(&t, 3010u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 34u, 0, 32, 255, 1, 0, 249, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, now);
+        }
+        CHECK(t.slots[34].sinking == 1,
+            "sv_fps 40 BodySink (-1.0u every 4 ticks after 5s rest) triggers sinking in 2 drops");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    free(mdx[0].raw);
+    free(mdx[1].raw);
+    free(mdx[2].raw);
+    printf("ragdoll_mp_test: sv_fps 40 timing, velocity, framehold, and sinking checks passed\n");
+}
+
 int main(void)
 {
     test_all_mp_models_and_clips();
@@ -4914,6 +5264,7 @@ int main(void)
     test_hd_repositioned_adapter_and_dismember();
     test_crash_vip_models_and_fades();
     test_xmas_models_and_fades();
+    test_sv_fps_40_timing_and_velocity();
 
     if (g_fails == 0) {
         printf("ragdoll_mp_test: ALL PASSED\n");
