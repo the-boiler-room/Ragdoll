@@ -144,7 +144,7 @@ struct rd_runtime_s {
     unsigned int fade_count;
     rd_runtime_fade *extra_fades;
     double impulse_gain,impulse_maximum,rolling_friction,impact_scale,bullet_impact_scale,blast_impact_scale,blast_z_to_xy;
-    double impulse_vertical,wake_time,wake_speed;
+    double impulse_vertical,wake_time,wake_speed,tick_seconds;
     uint32_t epoch,last_shot,shot_count;
     struct {rd_shot_event event;uint32_t scene;} shots[RD_SHOT_CAPACITY];
     rd_runtime_impulse_stats impulses;
@@ -305,7 +305,7 @@ rd_runtime *rd_runtime_create(const rd_runtime_asset *asset,const rd_physics_con
     rd_runtime *r;if(!finite_value(now)||!valid_asset(asset))return NULL;
     r=(rd_runtime *)calloc(1,sizeof *r);if(!r)return NULL;
     r->world=rd_physics_create(config);if(!r->world){free(r);return NULL;}
-    rd_physics_tuning_defaults(&r->tuning);r->asset=asset;r->clock.origin=now;r->impact_scale=1;r->bullet_impact_scale=1;r->blast_impact_scale=1;r->blast_z_to_xy=0.55;r->impulse_gain=.5;r->impulse_maximum=5;r->rolling_friction=.002;
+    rd_physics_tuning_defaults(&r->tuning);r->asset=asset;r->clock.origin=now;r->impact_scale=1;r->bullet_impact_scale=1;r->blast_impact_scale=1;r->blast_z_to_xy=0.55;r->impulse_gain=.5;r->impulse_maximum=5;r->rolling_friction=.002;r->tick_seconds=0.1;
     r->assets[0].rig=RD_RIG_THUG;r->assets[0].asset=asset;r->asset_count=1;return r;
 }
 const rd_runtime_asset *rd_runtime_find_asset(const rd_runtime *r,uint32_t rig)
@@ -517,6 +517,42 @@ void rd_runtime_destroy(rd_runtime *r)
     rd_physics_destroy(r->world);
     while(r->owned_assets){rd_owned_asset *next=r->owned_assets->next;free_owned_asset(r->owned_assets);r->owned_assets=next;}
     free(r);
+}
+int rd_runtime_clear_actors(rd_runtime *r,double now)
+{
+    unsigned int i;
+    if(!r||r->failed)return 0;
+    for(i=0;i<RD_RUNTIME_MAX_ACTORS;++i)if(r->actors[i])rd_runtime_remove(r,&r->actors[i]->key);
+    while(r->movers)rd_runtime_remove_mover(r,r->movers);
+    r->clock.origin=finite_value(now)?now:0.0;
+    r->clock.ticks=0;
+    r->fraction=0.0;
+    r->scene=0;
+    r->epoch=0;
+    r->last_shot=0;
+    r->shot_count=0;
+    memset(&r->impulses,0,sizeof r->impulses);
+    memset(&r->faults,0,sizeof r->faults);
+    return 1;
+}
+void rd_runtime_detach_models(rd_runtime *r)
+{
+    unsigned int i;
+    if(!r)return;
+    for(i=0;i<RD_RUNTIME_MAX_ACTORS;++i){
+        rd_runtime_actor *a=r->actors[i];
+        if(!a)continue;
+        a->models[0]=NULL;
+        a->models[1]=NULL;
+        a->models[2]=NULL;
+        a->cache_scene=0;
+    }
+}
+int rd_runtime_set_tick_seconds(rd_runtime *r,double seconds)
+{
+    if(!r||!finite_value(seconds)||seconds<0.005||seconds>0.25)return 0;
+    r->tick_seconds=seconds;
+    return 1;
 }
 int rd_runtime_add_convex(rd_runtime *r,const rd_convex *shape)
 {return r&&!r->failed&&rd_physics_add_convex(r->world,shape);}
@@ -804,8 +840,9 @@ static void lock_sinking_actor(rd_runtime *r,rd_runtime_actor *a)
 int rd_runtime_animation_motion(rd_runtime *r,const rd_entity_key *key,const rd_snapshot_motion *motion,double end)
 {
     rd_runtime_actor *a=find(r,key);
+    double dur=(r&&finite_value(r->tick_seconds)&&r->tick_seconds>=0.005&&r->tick_seconds<=0.25)?r->tick_seconds:0.1;
     if(!a||a->sinking)return 0;
-    return valid_animation_motion(a,motion,end)&&apply_animation_motion(a,motion,end,0.1);
+    return valid_animation_motion(a,motion,end)&&apply_animation_motion(a,motion,end,dur);
 }
 
 int rd_runtime_schedule_animation_motion_span(rd_runtime *r,const rd_entity_key *key,
@@ -836,7 +873,8 @@ int rd_runtime_schedule_animation_motion_span(rd_runtime *r,const rd_entity_key 
 int rd_runtime_schedule_animation_motion(rd_runtime *r,const rd_entity_key *key,
     const rd_snapshot_motion *motion,double end,double available)
 {
-    return rd_runtime_schedule_animation_motion_span(r,key,motion,end,0.1,available);
+    double dur=(r&&finite_value(r->tick_seconds)&&r->tick_seconds>=0.005&&r->tick_seconds<=0.25)?r->tick_seconds:0.1;
+    return rd_runtime_schedule_animation_motion_span(r,key,motion,end,dur,available);
 }
 
 static void advance_animation_motion(rd_runtime_actor *a,double now)
@@ -1530,7 +1568,7 @@ int rd_runtime_adapt_variant_mdx(rd_runtime *r,uint32_t rig,const rd_runtime_ass
     unsigned int body_so_to_body[8],legs_so_to_body[8];
     const rd_skin_pose *poses0;
 
-    if(!r||r->failed||!rig||!base_variant||!stock_rest_vertices||!raw||!bytes)return 0;
+    if(!r||r->failed||!rig||!base_variant||!raw||!bytes)return 0;
     if(base_variant->bodies!=15u||!base_variant->frames||base_variant->pose_indices)return 0;
 
     for(i=0;i<r->asset_count;++i){
@@ -1548,6 +1586,7 @@ int rd_runtime_adapt_variant_mdx(rd_runtime *r,uint32_t rig,const rd_runtime_ass
            hdr[slot_idx][6]<=0||hdr[slot_idx][9]!=(int32_t)base_variant->frames||
            hdr[slot_idx][22]!=(int32_t)blen)return 0;
         vcount[slot_idx]=(uint32_t)hdr[slot_idx][6];
+        if(!stock_rest_vertices&&vcount[slot_idx]!=bp->vertices)return 0;
         fsize[slot_idx]=(uint32_t)hdr[slot_idx][4];
         fofs[slot_idx]=(uint32_t)hdr[slot_idx][15];
         cofs[slot_idx]=(uint32_t)hdr[slot_idx][16];
@@ -1695,6 +1734,30 @@ int rd_runtime_adapt_variant_mdx(rd_runtime *r,uint32_t rig,const rd_runtime_ass
             v_off+=vcount[s];
         }
         if(t_off!=total_tris)goto fail;
+    }
+
+    if(!stock_rest_vertices){
+        /* Same-vertex-count recompiled MDX variant (e.g. main/players/male_vip vs crash/pak1.pak):
+         * preserve calibrated poses, weights, regions, and damage map while adopting VFS MDX hashes & glcmds. */
+        memcpy(owned->poses,base_variant->poses,(size_t)base_variant->frames*base_variant->bodies*sizeof *owned->poses);
+        memcpy(owned->weights,base_variant->weights,(size_t)total_verts*base_variant->bodies*sizeof *owned->weights);
+        if(base_variant->region_count>5u)goto fail;
+        owned->asset.region_count=base_variant->region_count;
+        memcpy(owned->regions,base_variant->regions,(size_t)base_variant->region_count*sizeof *owned->regions);
+        if(base_variant->damage_regions){
+            memcpy(owned->damage_regions,base_variant->damage_regions,
+                (size_t)base_variant->bodies*sizeof *owned->damage_regions);
+        }else{
+            free(owned->damage_regions);
+            owned->damage_regions=NULL;
+            owned->asset.damage_regions=NULL;
+        }
+        if(!valid_asset(&owned->asset))goto fail;
+        owned->next=r->owned_assets;
+        r->owned_assets=owned;
+        r->assets[asset_slot].asset=&owned->asset;
+        free(custom_v0);free(shifts);
+        return 2;
     }
 
     /* Pass 3: collect torso (body so0) and pelvis (legs so0) vertex lists to track per-frame shift. */
@@ -1911,38 +1974,51 @@ static int prepare_initial(rd_runtime *r,rd_runtime_actor *a,const rd_runtime_cl
         visible.origin[i]+=sample->pose_origin_offset[i];
         old.origin[i]=m->previous_origin[i];old.angles[i]=m->previous_angles[i];
         next.origin[i]=m->origin[i];next.angles[i]=m->angles[i];}
-    old.scale=m->previous_scale;next.scale=m->scale;seconds=(m->tick-m->previous_tick)*.1;
-    for(j=0;j<3;++j){
-        double snapshot_velocity=(m->origin[j]-m->previous_origin[j])*asset->metres_per_unit/seconds;
-        int use_event_velocity=early||(event->impact_valid&&event->impact_delta_valid&&m->tick>=event->server_tick&&m->tick-event->server_tick<=1u);
-        double ev_vel=event->velocity[j];
-        if(use_event_velocity&&event->impact_valid&&event->impact_radial&&event->impact_delta_valid&&r->blast_z_to_xy>0){
-            double redir[3]={event->impact_delta[0],event->impact_delta[1],event->impact_delta[2]};
-            redirect_radial_z(redir,r->blast_z_to_xy);
-            ev_vel+=redir[j]-event->impact_delta[j];
+    old.scale=m->previous_scale;next.scale=m->scale;
+    {
+        double tick_sec=(r&&finite_value(r->tick_seconds)&&r->tick_seconds>=0.005&&r->tick_seconds<=0.25)?r->tick_seconds:0.1;
+        double snap_seconds=(m->tick-m->previous_tick)*tick_sec;
+        double pose_seconds=(motion_old!=motion_new&&clip->track.seconds_per_frame>snap_seconds)?clip->track.seconds_per_frame:snap_seconds;
+        rd_model_transform old_pose_xf=old;
+        seconds=snap_seconds;
+        if(pose_seconds>snap_seconds&&snap_seconds>1e-9){
+            double ratio=pose_seconds/snap_seconds;
+            for(j=0;j<3;++j)old_pose_xf.origin[j]=next.origin[j]-(next.origin[j]-old.origin[j])*ratio;
         }
-        double root_velocity=use_event_velocity?ev_vel*asset->metres_per_unit:snapshot_velocity;
-        if(!finite_value(root_velocity))return 0;
-        velocity_delta[j]=root_velocity-snapshot_velocity;
-        if(j<2)a->birth_root_velocity[j]=root_velocity;
-    }
-#if defined(RD_TRACKING_DIAGNOSTICS) || defined(KP_RAGDOLL_MOTION_CANDIDATE)
-    if(hierarchical_reference_enabled()&&!hierarchical_reference(asset,sample_old,
-        sample_new,sample->fraction,hierarchy))return 0;
-#endif
-    for(i=0;i<asset->bodies;++i){
-        if(!rd_handover_initial(motion_old+i,motion_new+i,&old,&next,&sample->transform,sample->fraction,
-            seconds,asset->metres_per_unit,a->initial+i))return 0;
-#if defined(RD_TRACKING_DIAGNOSTICS) || defined(KP_RAGDOLL_MOTION_CANDIDATE)
-        if(hierarchical_reference_enabled())local=hierarchy[i];else
-#endif
-        if(!rd_pose_interpolate(sample_old+i,sample_new+i,sample->fraction,&local))return 0;
-        if(!rd_model_pose_world(&visible,&local,&a->initial[i].pose))return 0;
         for(j=0;j<3;++j){
-            a->initial[i].pose.position[j]*=asset->metres_per_unit;
-            a->initial[i].linear_velocity[j]+=velocity_delta[j];
+            double snapshot_velocity=(m->origin[j]-m->previous_origin[j])*asset->metres_per_unit/snap_seconds;
+            int use_event_velocity=early||(event->impact_valid&&event->impact_delta_valid&&m->tick>=event->server_tick&&m->tick-event->server_tick<=1u);
+            double ev_vel=event->velocity[j];
+            double root_velocity;
+            if(use_event_velocity&&event->impact_valid&&event->impact_radial&&event->impact_delta_valid&&r->blast_z_to_xy>0){
+                double redir[3];
+                redir[0]=event->impact_delta[0];redir[1]=event->impact_delta[1];redir[2]=event->impact_delta[2];
+                redirect_radial_z(redir,r->blast_z_to_xy);
+                ev_vel+=redir[j]-event->impact_delta[j];
+            }
+            root_velocity=use_event_velocity?ev_vel*asset->metres_per_unit:snapshot_velocity;
+            if(!finite_value(root_velocity))return 0;
+            velocity_delta[j]=root_velocity-snapshot_velocity;
+            if(j<2)a->birth_root_velocity[j]=root_velocity;
         }
-        a->bind[i]=a->previous[i]=a->current[i]=a->initial[i].pose;
+#if defined(RD_TRACKING_DIAGNOSTICS) || defined(KP_RAGDOLL_MOTION_CANDIDATE)
+        if(hierarchical_reference_enabled()&&!hierarchical_reference(asset,sample_old,
+            sample_new,sample->fraction,hierarchy))return 0;
+#endif
+        for(i=0;i<asset->bodies;++i){
+            if(!rd_handover_initial(motion_old+i,motion_new+i,&old_pose_xf,&next,&sample->transform,sample->fraction,
+                pose_seconds,asset->metres_per_unit,a->initial+i))return 0;
+#if defined(RD_TRACKING_DIAGNOSTICS) || defined(KP_RAGDOLL_MOTION_CANDIDATE)
+            if(hierarchical_reference_enabled())local=hierarchy[i];else
+#endif
+            if(!rd_pose_interpolate(sample_old+i,sample_new+i,sample->fraction,&local))return 0;
+            if(!rd_model_pose_world(&visible,&local,&a->initial[i].pose))return 0;
+            for(j=0;j<3;++j){
+                a->initial[i].pose.position[j]*=asset->metres_per_unit;
+                a->initial[i].linear_velocity[j]+=velocity_delta[j];
+            }
+            a->bind[i]=a->previous[i]=a->current[i]=a->initial[i].pose;
+        }
     }
     a->snapped_motion_tick=snapped?m->tick:0;
     a->birth_from_living_pose=early;
@@ -2371,21 +2447,22 @@ int rd_runtime_mesh_for_models(rd_runtime *r,const rd_scene_binding *binding,con
 #endif
             a->body=rd_physics_add_actor_at_age(r->world,&rig,a->initial,&clip->track,early?0:capture_age(clip,sample));
             if(a->body){
+                double tick_sec=(finite_value(r->tick_seconds)&&r->tick_seconds>=0.005&&r->tick_seconds<=0.25)?r->tick_seconds:0.1;
+                double death_age=binding->motion.tick>=event->server_tick?
+                    (binding->motion.tick-event->server_tick)*tick_sec:0;
                 rd_physics_actor_contact_owner(a->body,a);
                 if(count_lost_limbs(a->asset,sample->invisible_objects)>=2u)
                     a->free_ragdoll=1;
-                double death_age=binding->motion.tick>=event->server_tick?
-                    (binding->motion.tick-event->server_tick)*.1:0;
                 if(!apply_actor_tuning(r,a)||
                    !rd_physics_actor_gravity(a->body,&r->tuning,death_age)){
                     retire_fault(r,a,RD_RUNTIME_FAULT_INITIALIZATION);return 0;}
                 a->gravity=r->tuning;
                 if(rd_runtime_visibility(r,&a->key,sample->invisible_objects)!=1){
-                    rd_physics_remove_actor(r->world,a->body);a->body=NULL;return 0;
+                    rd_runtime_remove(r,&a->key);return 0;
                 }
                 a->birth_scene=r->scene;a->death_sequence=event->sequence;
                 rd_runtime_animation_motion(r,&a->key,&binding->motion,r->clock.origin+
-                    (r->clock.ticks+r->fraction)*RD_STEP_SECONDS+(1-sample->fraction)*.1);
+                    (r->clock.ticks+r->fraction)*RD_STEP_SECONDS+(1-sample->fraction)*tick_sec);
                 lethal_impulse(r,a,binding,event);
                 /* A recorded launch is physical before the SDK can express
                  * it in the next snapshot's root position. */
@@ -2394,6 +2471,9 @@ int rd_runtime_mesh_for_models(rd_runtime *r,const rd_scene_binding *binding,con
                     if(event->impact_radial)a->free_vertical=1;
                     rd_physics_actor_release_vertical(a->body);
                 }
+            }else{
+                /* Free the 215KB actor record when ODE physics slots are full instead of leaving an orphan. */
+                rd_runtime_remove(r,&a->key);
             }
         }
         return 0; /* All parts retain the original visible pose on capture. */
@@ -2401,19 +2481,32 @@ int rd_runtime_mesh_for_models(rd_runtime *r,const rd_scene_binding *binding,con
     if(rd_runtime_visibility(r,&a->key,sample->invisible_objects)!=1||
        (a->birth_scene==r->scene&&!a->birth_published))return 0;
     if(part->slot==0&&a->alt_head){
-        if(count!=a->alt_head_vertices||!name||strcmp(name,a->alt_head_name)||
-           raw!=a->models[0]||bytes!=a->alt_head_bytes||!rebuild(r,a))return 0;
+        if(count!=a->alt_head_vertices||!name||strcmp(name,a->alt_head_name)||bytes!=a->alt_head_bytes)return 0;
+        if(!a->models[0]&&raw){
+            uint32_t rebind_fs=0,rebind_fo=0;
+            if(!alt_head_matches(asset,part,name,raw,bytes,count,&rebind_fs,&rebind_fo)||
+               rebind_fs!=a->alt_head_frame_size||rebind_fo!=a->alt_head_frames_offset)return 0;
+            a->models[0]=raw;
+            a->cache_scene=0;
+        }
+        if(raw!=a->models[0]||!rebuild(r,a))return 0;
         if(!rd_transform_prepare(&sample->transform,&pt))return 0;
         for(i=0;i<count;++i){
-            double shifted[3]={a->alt_head_verts[i][0],a->alt_head_verts[i][1],a->alt_head_verts[i][2]+a->visual_z_offset};
+            double shifted[3];
+            shifted[0]=a->alt_head_verts[i][0];shifted[1]=a->alt_head_verts[i][1];shifted[2]=a->alt_head_verts[i][2]+a->visual_z_offset;
             if(!rd_prepared_world_to_model(&pt,shifted,local)||
                !rd_prepared_world_dir_model(&pt,a->alt_head_norms[i],world))return 0;
             for(j=0;j<3;++j){points[i][j]=(float)local[j];normals[i][j]=(float)world[j];}
         }
         return 1;
     }
-    if(count!=part->vertices||!name||strcmp(name,part->name)||
-       raw!=a->models[part->slot]||bytes!=part->bytes||!rebuild(r,a))return 0;
+    if(count!=part->vertices||!name||strcmp(name,part->name)||bytes!=part->bytes)return 0;
+    if(!a->models[part->slot]&&raw){
+        if(!model_matches(asset,part,name,raw,bytes,count))return 0;
+        a->models[part->slot]=raw;
+        a->cache_scene=0;
+    }
+    if(raw!=a->models[part->slot]||!rebuild(r,a))return 0;
     if(!rd_transform_prepare(&sample->transform,&pt))return 0;
     for(i=0;i<count;++i){
         double shifted[3]={a->vertices[part->first_vertex+i][0],a->vertices[part->first_vertex+i][1],
@@ -2480,20 +2573,23 @@ int rd_runtime_set_visual_z_offset(rd_runtime *r,const rd_entity_key *key,double
 }
 int rd_runtime_lighting_origin(const rd_runtime *r,const rd_entity_key *key,float out[3])
 {
-    rd_runtime_actor *a;unsigned int axis;int moved=0;
+    rd_runtime_actor *a;unsigned int axis;int moved=0;double torso_u[3];
     if(!r||r->failed||!out||(a=find(r,key))==NULL||(!a->body&&!a->frozen)||
-       (a->birth_scene==r->scene&&!a->birth_published))return RD_LIGHT_ORIGIN_NONE;
+       (a->birth_scene==r->scene&&!a->birth_published)||a->asset->metres_per_unit<=0.0)return RD_LIGHT_ORIGIN_NONE;
     for(axis=0;axis<3;++axis){
         double torso=(1-r->fraction)*a->previous[0].position[axis]+r->fraction*a->current[0].position[axis];
         double delta=(torso-a->bind[0].position[axis])/a->asset->metres_per_unit;
-        /* Translate the stock sample with the torso. In particular, falling
-         * over does not rotate the stock probe into the floor. */
+        double z_shift=(axis==2&&!a->sinking)?a->visual_z_offset:0.0;
+        torso_u[axis]=torso/a->asset->metres_per_unit+z_shift;
+        /* Translate the stock sample with the torso. Keep the probe above the
+         * pelvis world Z once fallen so resting corpses never probe inside floor solid. */
         if(fabs(delta)<1e-5)delta=0;
         if(delta!=0)moved=1;
-        out[axis]=(float)(a->sample.transform.origin[axis]+delta+(axis==2?a->visual_z_offset:0));
-        if(axis==2&&a->visual_z_offset!=0)moved=1;
+        out[axis]=(float)(a->sample.transform.origin[axis]+delta+z_shift);
+        if(axis==2&&z_shift!=0)moved=1;
         if(!(out[axis]>=-FLT_MAX&&out[axis]<=FLT_MAX))return RD_LIGHT_ORIGIN_NONE;
     }
+    if(moved&&(double)out[2]<torso_u[2])out[2]=(float)torso_u[2];
     return moved?RD_LIGHT_ORIGIN_MOVED:RD_LIGHT_ORIGIN_STOCK;
 }
 int rd_runtime_torso_origin(const rd_runtime *r,const rd_entity_key *key,float out[3])

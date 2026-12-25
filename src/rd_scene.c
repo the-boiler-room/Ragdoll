@@ -4,7 +4,7 @@
 int rd_scene_sort(void *entities,size_t count,size_t stride,rd_scene_binding *bindings,
     int (*compare)(const void *,const void *))
 {
-    union { double align; unsigned char bytes[RD_LEGACY_ENTITY_BYTES]; } saved;
+    union { double align; unsigned char bytes[512]; } saved;
     unsigned char *base=(unsigned char *)entities;
     size_t i,j;
     if(count>65536u || stride<192u || stride>512u || !compare ||

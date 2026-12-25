@@ -124,6 +124,9 @@ const rd_skin_pose *rd_runtime_clip_pose(const rd_runtime_asset *,const rd_runti
 const rd_runtime_clip *rd_runtime_capture_clip(const rd_runtime_asset *,const rd_death_event *,
     const rd_snapshot_motion *,int frame);
 void rd_runtime_destroy(rd_runtime *);
+int rd_runtime_clear_actors(rd_runtime *,double now);
+void rd_runtime_detach_models(rd_runtime *);
+int rd_runtime_set_tick_seconds(rd_runtime *,double seconds);
 int rd_runtime_add_convex(rd_runtime *,const rd_convex *);
 int rd_runtime_prepare_world(rd_runtime *);
 /* Snapshot endpoints use the same absolute seconds as rd_runtime_frame.
