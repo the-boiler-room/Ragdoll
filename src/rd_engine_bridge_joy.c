@@ -77,15 +77,61 @@ static int perf_val_enabled(const char *s)
     return (s && s[0] && strcmp(s, "0") != 0) ? 1 : 0;
 }
 
-static void perf_resolve_path(const char *spec, char out[512])
+static int perf_resolve_path(const char *spec, char out[512])
 {
     const char *gdir = (g_host.fs_gamedir) ? g_host.fs_gamedir() : NULL;
-    if (spec && spec[0] && strcmp(spec, "0") != 0 && strcmp(spec, "1") != 0) {
-        snprintf(out, 512, "%s", spec);
-    } else if (gdir && gdir[0]) {
-        snprintf(out, 512, "%s/ragdoll_perf.csv", gdir);
-    } else {
-        snprintf(out, 512, "ragdoll_perf.csv");
+    size_t len, i;
+    int allow_rel_prefix = 0;
+
+    if (!out)
+        return 0;
+    out[0] = 0;
+    if (!spec || !spec[0] || strcmp(spec, "0") == 0 || strcmp(spec, "1") == 0) {
+        if (gdir && gdir[0])
+            snprintf(out, 512, "%s/ragdoll_perf.csv", gdir);
+        else
+            snprintf(out, 512, "ragdoll_perf.csv");
+        return 1;
+    }
+
+    len = strlen(spec);
+    if (len < 5u || len >= 240u)
+        return 0;
+    if (spec[0] == '/' || spec[0] == '\\' || spec[0] == '.')
+        return 0;
+    if (spec[len - 1u] == '/' || spec[len - 1u] == '\\')
+        return 0;
+    if (strstr(spec, "..") != NULL)
+        return 0;
+    for (i = 0u; i < len; ++i) {
+        unsigned char c = (unsigned char)spec[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == '\\';
+        if (!ok)
+            return 0;
+        if ((c == '/' || c == '\\') && i + 1u < len && (spec[i + 1u] == '/' || spec[i + 1u] == '\\'))
+            return 0;
+    }
+    if (_stricmp(spec + len - 4u, ".csv") != 0)
+        return 0;
+    if (spec[len - 5u] == '/' || spec[len - 5u] == '\\')
+        return 0;
+
+    if (!strncmp(spec, "mission-out/", 12) || !strncmp(spec, "mission-out\\", 12) ||
+        !strncmp(spec, "build-opt/", 10) || !strncmp(spec, "build-opt\\", 10))
+        allow_rel_prefix = 1;
+
+    if (allow_rel_prefix) {
+        int n = snprintf(out, 512, "%s", spec);
+        return (n > 0 && n < 512) ? 1 : 0;
+    }
+    if (gdir && gdir[0]) {
+        int n = snprintf(out, 512, "%s/%s", gdir, spec);
+        return (n > 0 && n < 512) ? 1 : 0;
+    }
+    {
+        int n = snprintf(out, 512, "%s", spec);
+        return (n > 0 && n < 512) ? 1 : 0;
     }
 }
 
@@ -96,12 +142,16 @@ static int perf_log_flush(const char *explicit_path, int report)
     uint32_t start, i, written = 0u;
     const char *spec = (explicit_path && explicit_path[0]) ? explicit_path
         : (perf_last_val[0] ? perf_last_val : (cl_ragdoll_perf_log ? HOST_CVAR_STR(cl_ragdoll_perf_log) : ""));
+    if (!perf_resolve_path(spec, path)) {
+        if (report)
+            HOST_PRINTF("cl_ragdoll_perf_log: rejected unsafe path (safe relative .csv only)\n");
+        return 0;
+    }
     if (!perf_ring || perf_count == 0u) {
         if (report)
             HOST_PRINTF("cl_ragdoll_perf_log: no samples buffered\n");
         return 0;
     }
-    perf_resolve_path(spec, path);
     if (fopen_s(&f, path, "wb") != 0 || !f) {
         if (report)
             HOST_PRINTF("cl_ragdoll_perf_log: cannot write %s\n", path);
@@ -3361,7 +3411,8 @@ void rd_joy_before_render(double cl_time_sec, const void *entities, int count)
 
     {
         const char *perf_str = cl_ragdoll_perf_log ? HOST_CVAR_STR(cl_ragdoll_perf_log) : "";
-        int perf_on = perf_val_enabled(perf_str);
+        char perf_chk[512];
+        int perf_on = perf_val_enabled(perf_str) && perf_resolve_path(perf_str, perf_chk);
         if (perf_was_enabled && (!perf_on || strcmp(perf_last_val, perf_str) != 0)) {
             if (perf_count > 0u)
                 perf_log_flush(perf_last_val, 0);

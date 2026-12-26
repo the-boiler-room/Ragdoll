@@ -1921,12 +1921,44 @@ static void run_phase2_lifecycle_and_camera_tests(const kpx_ragdoll_plugin_t *ap
     }
     g_mock_cam_wall_enabled = 0;
 
-    /* 2b. Phase 4 live ODE timing CSV telemetry (cl_ragdoll_perf_log auto-flush) */
+    /* 2b. Phase 4 live ODE timing CSV telemetry (cl_ragdoll_perf_log auto-flush + path hardening) */
     {
+        static const char *const bad_paths[5] = {
+            "..\\evil.exe",
+            "C:\\evil.csv",
+            "/abs.csv",
+            "build-opt\\..\\escape.csv",
+            "build-opt\\notcsv.txt"
+        };
         const char *csv_path = "build-opt\\perf_telemetry_selftest.csv";
         FILE *pf = NULL;
         char hdr[160] = {0}, line[160] = {0};
-        int rows = 0, valid_rows = 0;
+        int rows = 0, valid_rows = 0, bi;
+
+        /* Verify svc_stufftext hostile/traversal/non-.csv paths are rejected and never create files */
+        for (bi = 0; bi < 5; ++bi) {
+            remove(bad_paths[bi]);
+            mock_cvar_set("cl_ragdoll_perf_log", bad_paths[bi]);
+            g_now += 0.025; g_sframe++;
+            api->scene_clear(); g_render_ent_count = 0;
+            api->begin_snapshot((uint32_t)g_sframe, g_now);
+            api->observe_entity(1u, 1, 32, 255, 0, 0, 236, org, org[2], ang0, 0.0f, inv0, mnames);
+            bind_player_parts(api, 1u, org, ang0, 236);
+            api->end_snapshot();
+            api->before_render(g_now, g_render_ents, g_render_ent_count);
+            mock_cvar_set("cl_ragdoll_perf_log", "0");
+            g_now += 0.025; g_sframe++;
+            api->scene_clear(); g_render_ent_count = 0;
+            api->begin_snapshot((uint32_t)g_sframe, g_now);
+            api->observe_entity(1u, 1, 32, 255, 0, 0, 236, org, org[2], ang0, 0.0f, inv0, mnames);
+            bind_player_parts(api, 1u, org, ang0, 236);
+            api->end_snapshot();
+            api->before_render(g_now, g_render_ents, g_render_ent_count);
+            pf = fopen(bad_paths[bi], "rb");
+            check(pf == NULL, "cl_ragdoll_perf_log rejects hostile/traversal/non-csv path");
+            if (pf) { fclose(pf); remove(bad_paths[bi]); }
+        }
+
         remove(csv_path);
         mock_cvar_set("cl_ragdoll_perf_log", csv_path);
         for (step = 0; step < 6; ++step) {
