@@ -23,4 +23,7 @@ int rd_engine_world_build_proxy(rd_runtime *,double metres_per_unit,int clip_bru
  * while any physics geometry borrows it. No incoming plane limit is added. */
 int rd_engine_model_shapes(unsigned int model,double metres_per_unit,int clip_brushes,
     const rd_brush_proxy_options *,rd_convex **storage,uint32_t *count,rd_engine_world_stats *);
+/* Fast deterministic 64-bit FNV-1a fingerprint of model 0 collision brushes
+ * (without building convex hulls). Returns 0 if the world is unavailable. */
+uint64_t rd_engine_world_fingerprint(int clip_brushes);
 #endif

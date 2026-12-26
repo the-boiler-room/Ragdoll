@@ -976,6 +976,23 @@ void rd_physics_destroy(rd_physics_world *world)
     free(world->static_entries);free(world->static_nodes);free(world->static_shapes);free(world->carrier_contacts);
     free(world); if(!--ode_users) dCloseODE();
 }
+void rd_physics_reset_session(rd_physics_world *world,double gravity_z)
+{
+    unsigned int i;
+    if(!world) return;
+    for(i=0;i<RD_PHYSICS_MAX_ACTORS;++i) if(world->actors[i]) rd_physics_remove_actor(world,world->actors[i]);
+    while(world->movers) rd_physics_remove_mover(world,world->movers);
+    while(world->dormant) rd_physics_remove_dormant(world,world->dormant);
+    dJointGroupEmpty(world->contacts);
+    memset(&world->stats,0,sizeof world->stats);
+    world->wake_count=0;
+    world->carrier_contact_count=0;
+    world->carrier_contact_failed=0;
+    if(finite_value(gravity_z)){
+        world->config.gravity[2]=gravity_z;
+        dWorldSetGravity(world->world,world->config.gravity[0],world->config.gravity[1],gravity_z);
+    }
+}
 int rd_physics_add_convex(rd_physics_world *world,const rd_convex *shape)
 {
     dGeomID geom;

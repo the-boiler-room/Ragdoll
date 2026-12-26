@@ -124,6 +124,12 @@ const rd_skin_pose *rd_runtime_clip_pose(const rd_runtime_asset *,const rd_runti
 const rd_runtime_clip *rd_runtime_capture_clip(const rd_runtime_asset *,const rd_death_event *,
     const rd_snapshot_motion *,int frame);
 void rd_runtime_destroy(rd_runtime *);
+/* Wipe all live actors, movers, shots, faults, and clock state while keeping
+ * registered assets/variants and the static ODE collision world intact. */
+void rd_runtime_reset_session(rd_runtime *,double now,double gravity_z);
+/* Rebase the clock origin of a freshly created or reset empty runtime before
+ * its first rendered scene (no-op once any scene or body exists). */
+void rd_runtime_rebase_empty(rd_runtime *,double now);
 int rd_runtime_add_convex(rd_runtime *,const rd_convex *);
 int rd_runtime_prepare_world(rd_runtime *);
 /* Snapshot endpoints use the same absolute seconds as rd_runtime_frame.

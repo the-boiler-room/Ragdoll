@@ -518,6 +518,33 @@ void rd_runtime_destroy(rd_runtime *r)
     while(r->owned_assets){rd_owned_asset *next=r->owned_assets->next;free_owned_asset(r->owned_assets);r->owned_assets=next;}
     free(r);
 }
+void rd_runtime_reset_session(rd_runtime *r,double now,double gravity_z)
+{
+    unsigned int i;
+    if(!r)return;
+    for(i=0;i<RD_RUNTIME_MAX_ACTORS;++i)if(r->actors[i])rd_runtime_remove(r,&r->actors[i]->key);
+    while(r->movers)rd_runtime_remove_mover(r,r->movers);
+    rd_physics_reset_session(r->world,gravity_z);
+    r->clock.origin=finite_value(now)?now:0.0;
+    r->clock.ticks=0;
+    r->fraction=0.0;
+    r->scene=0;
+    r->epoch=0;
+    r->failed=0;
+    r->shot_count=0;
+    r->last_shot=0;
+    memset(&r->impulses,0,sizeof r->impulses);
+    memset(&r->faults,0,sizeof r->faults);
+}
+void rd_runtime_rebase_empty(rd_runtime *r,double now)
+{
+    unsigned int i;
+    if(!r||r->failed||r->scene!=0||r->movers||!finite_value(now))return;
+    for(i=0;i<RD_RUNTIME_MAX_ACTORS;++i)if(r->actors[i])return;
+    r->clock.origin=now;
+    r->clock.ticks=0;
+    r->fraction=0.0;
+}
 int rd_runtime_add_convex(rd_runtime *r,const rd_convex *shape)
 {return r&&!r->failed&&rd_physics_add_convex(r->world,shape);}
 int rd_runtime_prepare_world(rd_runtime *r)

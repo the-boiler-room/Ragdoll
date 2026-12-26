@@ -191,6 +191,9 @@ int rd_physics_read_initial(const rd_physics_actor *,rd_physics_initial *,unsign
 
 rd_physics_world *rd_physics_create(const rd_physics_config *config);
 void rd_physics_destroy(rd_physics_world *world);
+/* Clear all dynamic actors, movers, dormants, contacts, and stats while
+ * retaining the prepared static BSP convex world and spatial index. */
+void rd_physics_reset_session(rd_physics_world *world,double gravity_z);
 /* The convex storage must remain alive until the world is destroyed. */
 int rd_physics_add_convex(rd_physics_world *world,const rd_convex *shape);
 /* Rebuild the conservative immutable-world spatial index after additions. */

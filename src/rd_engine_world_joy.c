@@ -136,3 +136,51 @@ int rd_engine_world_build_proxy(rd_runtime *runtime, double scale, int clip_brus
     rd_numeric_end(saved);
     return result;
 }
+
+typedef struct {
+    uint32_t mask;
+    uint32_t brush_count;
+    uint64_t hash;
+} rd_world_fp_ctx_t;
+
+static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    size_t i;
+    for (i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static int rd_world_fp_cb(int contents, const double *planes, unsigned int side_count, void *user)
+{
+    rd_world_fp_ctx_t *ctx = (rd_world_fp_ctx_t *)user;
+    uint32_t c = (uint32_t)contents;
+    uint32_t sc = (uint32_t)side_count;
+
+    if (!(c & ctx->mask))
+        return 1;
+    ctx->hash = fnv1a_mix(ctx->hash, &c, sizeof c);
+    ctx->hash = fnv1a_mix(ctx->hash, &sc, sizeof sc);
+    if (planes && side_count > 0u)
+        ctx->hash = fnv1a_mix(ctx->hash, planes, (size_t)side_count * 4u * sizeof(double));
+    ++ctx->brush_count;
+    return 1;
+}
+
+uint64_t rd_engine_world_fingerprint(int clip_brushes)
+{
+    rd_world_fp_ctx_t ctx;
+
+    if (!g_world_enum_brushes)
+        return 0u;
+    ctx.mask = 3u | (clip_brushes ? 0x30000u : 0u);
+    ctx.brush_count = 0u;
+    ctx.hash = UINT64_C(14695981039346656037);
+    if (!g_world_enum_brushes(0u, rd_world_fp_cb, &ctx) || ctx.brush_count == 0u)
+        return 0u;
+    ctx.hash = fnv1a_mix(ctx.hash, &ctx.brush_count, sizeof ctx.brush_count);
+    return ctx.hash ? ctx.hash : 1u;
+}

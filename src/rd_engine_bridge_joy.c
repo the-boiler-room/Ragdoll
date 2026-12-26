@@ -50,6 +50,7 @@ static void *cl_ragdoll_impulse;
 static void *cl_ragdoll_maximpulse;
 static void *cl_ragdoll_rollingfriction;
 static void *cl_ragdoll_mp_profile_ver;
+static void *cl_ragdoll_worldcache;
 
 typedef struct {
     const char *name;
@@ -144,6 +145,7 @@ static int clip_mode;
 static unsigned int plane_budget = 32u;
 static double brush_error = 1.0;
 static char active_map[MAX_QPATH];
+static uint64_t active_bsp_checksum;
 
 #define RD_SS_GAME 2
 static rd_mp_tracker mp_tracker;
@@ -361,6 +363,74 @@ static double error_wanted(void)
     if (!(v >= 0.0 && v <= 1000.0))
         v = 1.0;
     return v;
+}
+
+static int worldcache_enabled(void)
+{
+    return !cl_ragdoll_worldcache || HOST_CVAR_FLOAT(cl_ragdoll_worldcache) != 0.0f;
+}
+
+static const char *current_client_mapname(void)
+{
+    int cs_models;
+    if (!g_host.client_cs_models || !g_host.client_configstring)
+        return NULL;
+    cs_models = g_host.client_cs_models();
+    if (cs_models <= 0)
+        return NULL;
+    return g_host.client_configstring(cs_models + 1);
+}
+
+static uint64_t hash_bytes64(uint64_t h, const void *data, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    size_t i;
+    for (i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t compute_bsp_checksum(void)
+{
+    int inlines;
+    int cm;
+    unsigned int pb;
+    double be;
+    uint64_t wfp, h;
+    const char *s;
+
+    if (!g_host.cm_num_inline_models)
+        return 0u;
+    inlines = g_host.cm_num_inline_models();
+    if (inlines < 1)
+        return 0u;
+    cm = clips_wanted();
+    pb = planes_wanted();
+    be = error_wanted();
+    wfp = rd_engine_world_fingerprint(cm);
+    if (!wfp)
+        return 0u;
+
+    h = UINT64_C(14695981039346656037);
+    h = hash_bytes64(h, &wfp, sizeof wfp);
+    h = hash_bytes64(h, &inlines, sizeof inlines);
+    h = hash_bytes64(h, &cm, sizeof cm);
+    h = hash_bytes64(h, &pb, sizeof pb);
+    h = hash_bytes64(h, &be, sizeof be);
+    if (g_host.fs_gamedir) {
+        s = g_host.fs_gamedir();
+        if (s && s[0])
+            h = hash_bytes64(h, s, strlen(s) + 1);
+    }
+    if (g_host.client_configstring) {
+        /* CS_MAPCHECKSUM == 31 in Kingpin protocol */
+        s = g_host.client_configstring(31);
+        if (s && s[0])
+            h = hash_bytes64(h, s, strlen(s) + 1);
+    }
+    return h ? h : 1u;
 }
 
 static double tuning_value(unsigned int i)
@@ -859,9 +929,8 @@ static void configure_runtime(void)
     }
 }
 
-static void clear_inline_movers(void)
+static void clear_inline_movers_only(void)
 {
-    rd_inline_cache *it;
     uint32_t i;
     for (i = 0; i < inline_mover_count; ++i) {
         if (runtime && inline_movers[i].mover)
@@ -871,6 +940,12 @@ static void clear_inline_movers(void)
     free(inline_movers);
     inline_movers = NULL;
     inline_mover_capacity = 0;
+}
+
+static void clear_inline_movers(void)
+{
+    rd_inline_cache *it;
+    clear_inline_movers_only();
     while (inline_cache) {
         it = inline_cache;
         inline_cache = it->next;
@@ -1058,7 +1133,7 @@ static void sync_inline_models(void)
     }
 }
 
-static void reset_client_runtime(int reset_tracker)
+static void reset_client_runtime(int reset_tracker, int clear_world)
 {
     memset(synth_corpses, 0, sizeof synth_corpses);
     memset(pending_gibs, 0, sizeof pending_gibs);
@@ -1067,6 +1142,23 @@ static void reset_client_runtime(int reset_tracker)
     memset(slot_lighting, 0, sizeof slot_lighting);
     if (reset_tracker && mp_tracker_ready)
         rd_mp_tracker_reset(&mp_tracker, ++epoch);
+
+    if (!clear_world && runtime && !runtime_failed && world_shapes) {
+        void *sv_grav = g_host.cvar_get ? g_host.cvar_get("sv_gravity", "800", 0) : NULL;
+        double grav_z = -(double)(sv_grav ? HOST_CVAR_FLOAT(sv_grav) : 800.0f) * rd_thug_runtime_asset.metres_per_unit;
+        clear_inline_movers_only();
+        rd_runtime_reset_session(runtime, 0.0, grav_z);
+        config_initialized = 0;
+        config_runtime = NULL;
+        scene_serial = 0;
+        scene_time = 0.0;
+        next_debug_report = 0.0;
+        runtime_failed = 0;
+        if (renderer && renderer->Clear)
+            renderer->Clear();
+        return;
+    }
+
     clear_inline_movers();
     if (runtime) {
         rd_runtime_destroy(runtime);
@@ -1082,6 +1174,7 @@ static void reset_client_runtime(int reset_tracker)
     runtime_failed = 0;
     active = 0;
     active_map[0] = 0;
+    active_bsp_checksum = 0u;
     if (renderer && renderer->Clear)
         renderer->Clear();
 }
@@ -1091,7 +1184,7 @@ static void destroy_runtime(void)
     if (game)
         game->BindServices(NULL);
     sp_clear_all();
-    reset_client_runtime(1);
+    reset_client_runtime(1, 1);
 }
 
 static int register_bank(rd_runtime *r, const rd_model_variant *bank, uint32_t n)
@@ -1302,6 +1395,7 @@ static int ensure_runtime(void)
 
     configure_runtime();
     active = 1;
+    active_bsp_checksum = compute_bsp_checksum();
     if (debug_enabled())
         HOST_PRINTF("cl_ragdoll: initialized runtime (%u brushes)\n", count);
     return 1;
@@ -1876,6 +1970,7 @@ void rd_joy_init(void)
     cl_ragdoll_maximpulse = g_host.cvar_get("cl_ragdoll_maximpulse", "10000", CVAR_ARCHIVE);
     cl_ragdoll_rollingfriction = g_host.cvar_get("cl_ragdoll_rollingfriction", "0.002", CVAR_ARCHIVE);
     cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "0", CVAR_ARCHIVE);
+    cl_ragdoll_worldcache = g_host.cvar_get("cl_ragdoll_worldcache", "1", 0);
 
     for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i)
         tune_vars[i].cvar = g_host.cvar_get(tune_vars[i].name, tune_vars[i].value, CVAR_ARCHIVE);
@@ -2120,10 +2215,32 @@ void rd_joy_detach_game(void)
     game = NULL;
 }
 
+static int same_cached_world(const char *mapname, uint64_t current_bsp_checksum)
+{
+    if (!worldcache_enabled() || !runtime || runtime_failed || !world_shapes)
+        return 0;
+    if (!mapname || !mapname[0] || !active_map[0] || strcmp(active_map, mapname) != 0)
+        return 0;
+    if (current_bsp_checksum == 0u || active_bsp_checksum != current_bsp_checksum)
+        return 0;
+    if (clip_mode != clips_wanted() || plane_budget != planes_wanted() || brush_error != error_wanted())
+        return 0;
+    return 1;
+}
+
 void rd_joy_server_spawn(const char *mapname)
 {
-    (void)mapname;
-    destroy_runtime();
+    uint64_t cur_csum;
+    int clear_world;
+
+    if (game)
+        game->BindServices(NULL);
+    sp_clear_all();
+    cur_csum = compute_bsp_checksum();
+    clear_world = !same_cached_world(mapname, cur_csum);
+    reset_client_runtime(1, clear_world);
+    if (mapname && mapname[0])
+        snprintf(active_map, sizeof active_map, "%s", mapname);
 }
 
 void rd_joy_server_boundary(int server_frame)
@@ -2236,17 +2353,36 @@ void rd_joy_server_frame_end(void)
 
 void rd_joy_server_shutdown(void)
 {
-    destroy_runtime();
+    if (game)
+        game->BindServices(NULL);
+    sp_clear_all();
+    /* Never tear down an active client ODE runtime during listen/demo server
+     * shutdown (e.g. demo EOF before client receives svc_disconnect): client
+     * rd_joy_disconnect() / rd_joy_client_map() own client runtime teardown. */
+    if (!g_host.client_is_active || !g_host.client_is_active())
+        destroy_runtime();
 }
 
 void rd_joy_client_map(const char *mapname)
 {
+    uint64_t cur_csum;
+    int clear_world;
+
     if (!mapname || !mapname[0])
         return;
-    /* Always rebuild client ragdoll runtime on map load, savegame load, or
-     * same-map restart so cl.time jumps never poison the physics clock. */
-    reset_client_runtime(!sp_game_active);
+    cur_csum = compute_bsp_checksum();
+    clear_world = !same_cached_world(mapname, cur_csum);
+    reset_client_runtime(!sp_game_active, clear_world);
     snprintf(active_map, sizeof active_map, "%s", mapname);
+
+    /* Eagerly pre-warm ODE runtime + BSP world shapes behind the loading plaque
+     * while CL_PrepRefresh() is running so wf=1 avoids a 184-642 ms hitch. */
+    if (worldcache_enabled() && cl_ragdoll && HOST_CVAR_FLOAT(cl_ragdoll) != 0.0f &&
+        !runtime && !runtime_failed &&
+        g_host.cm_num_inline_models && g_host.cm_num_inline_models() >= 1) {
+        if (ensure_runtime())
+            active_bsp_checksum = cur_csum ? cur_csum : compute_bsp_checksum();
+    }
 }
 
 void rd_joy_set_clientinfo_models(int client_idx, const char *dir, const char *head_override)
@@ -2280,8 +2416,11 @@ void rd_joy_begin_snapshot(uint32_t server_frame, double cl_time_sec)
 {
     if (!mp_tracker_ready)
         return;
-    if (!runtime && cl_time_sec >= 0.0)
+    if ((!runtime || scene_serial == 0u) && cl_time_sec >= 0.0) {
         scene_time = cl_time_sec;
+        if (runtime)
+            rd_runtime_rebase_empty(runtime, scene_time);
+    }
     if (wanted() && runtime && !sp_game_active && mp_tracker.pending_impact_count > 0u)
         rd_mp_flush_impacts(&mp_tracker, runtime, cl_time_sec);
     rd_mp_begin_snapshot(&mp_tracker, server_frame, cl_time_sec);
@@ -2889,9 +3028,20 @@ void rd_joy_before_render(double cl_time_sec, const void *entities, int count)
         return;
     }
     if (runtime) {
-        if (cl_time_sec < scene_time - 2.0) {
-            reset_client_runtime(!sp_game_active);
+        if (scene_serial == 0u) {
             scene_time = (cl_time_sec >= 0.0) ? cl_time_sec : 0.0;
+            rd_runtime_rebase_empty(runtime, scene_time);
+        } else if (cl_time_sec < scene_time - 2.0) {
+            const char *cur_map = current_client_mapname();
+            uint64_t cur_csum = compute_bsp_checksum();
+            int clear_world;
+            if (!cur_map || !cur_map[0])
+                cur_map = active_map;
+            clear_world = !same_cached_world(cur_map, cur_csum);
+            reset_client_runtime(!sp_game_active, clear_world);
+            scene_time = (cl_time_sec >= 0.0) ? cl_time_sec : 0.0;
+            if (runtime)
+                rd_runtime_rebase_empty(runtime, scene_time);
         } else if (cl_time_sec > scene_time) {
             scene_time = cl_time_sec;
         }
