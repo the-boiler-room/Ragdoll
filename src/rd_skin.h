@@ -2,7 +2,10 @@
 #ifndef KP_RD_SKIN_H
 #define KP_RD_SKIN_H
 
+#include <stdint.h>
+
 #define RD_SKIN_MAX_BODIES 32
+#define RD_SKIN_MAX_GROUP_VERTICES 2048u
 
 /* A rigid body's world-space transform. Quaternion order is w,x,y,z.
  * The source position and both poses must use the same coordinate frame. */
@@ -40,5 +43,14 @@ int rd_skin_prepare(unsigned int count, const rd_skin_pose *handover, const rd_s
 int rd_skin_vertex_prepared(const double vertex[3], const double normal[3], const double *weights,
                             unsigned int count, const rd_skin_prepared *prepared,
                             double point_out[3], double normal_out[3]);
+
+/* Reconcile deformed unit normals across shared seam normal_groups using a
+ * separate scratch buffer. Only vertices with eligible[v] != 0 (or all vertices
+ * when eligible == NULL) are read or written; ineligible vertices (e.g. stock
+ * slot-0 vertices when an alt-head override is active) are never touched. */
+void rd_skin_reconcile_normal_groups(const uint32_t *normal_groups,
+                                     const unsigned char *eligible,
+                                     unsigned int vertex_count,
+                                     double (*normals)[3]);
 
 #endif

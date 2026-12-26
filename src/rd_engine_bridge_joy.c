@@ -43,6 +43,7 @@ void rd_joy_set_host(const kpx_ragdoll_host_t *host)
 
 static void *cl_ragdoll;
 static void *cl_ragdoll_debug;
+static void *cl_ragdoll_perf_log;
 static void *cl_ragdoll_clipbrushes;
 static void *cl_ragdoll_brushplanes;
 static void *cl_ragdoll_brusherror;
@@ -50,6 +51,110 @@ static void *cl_ragdoll_impulse;
 static void *cl_ragdoll_maximpulse;
 static void *cl_ragdoll_rollingfriction;
 static void *cl_ragdoll_mp_profile_ver;
+
+#define RD_PERF_LOG_CAP 32768u
+
+typedef struct {
+    uint32_t tick;
+    double scene_time;
+    uint32_t sim_actors;
+    uint32_t frozen_actors;
+    uint32_t movers;
+    double step_us;
+    uint32_t substeps;
+} rd_perf_sample_t;
+
+static rd_perf_sample_t *perf_ring;
+static uint32_t perf_head;
+static uint32_t perf_count;
+static uint32_t perf_seq;
+static int perf_was_enabled;
+static char perf_last_val[512];
+static LARGE_INTEGER perf_qpc_freq;
+
+static int perf_val_enabled(const char *s)
+{
+    return (s && s[0] && strcmp(s, "0") != 0) ? 1 : 0;
+}
+
+static void perf_resolve_path(const char *spec, char out[512])
+{
+    const char *gdir = (g_host.fs_gamedir) ? g_host.fs_gamedir() : NULL;
+    if (spec && spec[0] && strcmp(spec, "0") != 0 && strcmp(spec, "1") != 0) {
+        snprintf(out, 512, "%s", spec);
+    } else if (gdir && gdir[0]) {
+        snprintf(out, 512, "%s/ragdoll_perf.csv", gdir);
+    } else {
+        snprintf(out, 512, "ragdoll_perf.csv");
+    }
+}
+
+static int perf_log_flush(const char *explicit_path, int report)
+{
+    char path[512];
+    FILE *f = NULL;
+    uint32_t start, i, written = 0u;
+    const char *spec = (explicit_path && explicit_path[0]) ? explicit_path
+        : (perf_last_val[0] ? perf_last_val : (cl_ragdoll_perf_log ? HOST_CVAR_STR(cl_ragdoll_perf_log) : ""));
+    if (!perf_ring || perf_count == 0u) {
+        if (report)
+            HOST_PRINTF("cl_ragdoll_perf_log: no samples buffered\n");
+        return 0;
+    }
+    perf_resolve_path(spec, path);
+    if (fopen_s(&f, path, "wb") != 0 || !f) {
+        if (report)
+            HOST_PRINTF("cl_ragdoll_perf_log: cannot write %s\n", path);
+        return 0;
+    }
+    fprintf(f, "tick,scene_time,sim_actors,frozen_actors,movers,step_us,substeps\n");
+    start = (perf_count < RD_PERF_LOG_CAP) ? 0u : perf_head;
+    for (i = 0u; i < perf_count; ++i) {
+        const rd_perf_sample_t *s = &perf_ring[(start + i) % RD_PERF_LOG_CAP];
+        fprintf(f, "%u,%.6f,%u,%u,%u,%.3f,%u\n",
+            s->tick, s->scene_time, s->sim_actors, s->frozen_actors,
+            s->movers, s->step_us, s->substeps);
+        ++written;
+    }
+    fclose(f);
+    perf_head = 0u;
+    perf_count = 0u;
+    if (report)
+        HOST_PRINTF("cl_ragdoll_perf_log: wrote %u samples to %s\n", written, path);
+    return (int)written;
+}
+
+static void perf_log_record(double stime, uint32_t sim, uint32_t frz, uint32_t mov,
+    double step_us, uint32_t substeps)
+{
+    rd_perf_sample_t *dst;
+    if (!perf_ring) {
+        perf_ring = (rd_perf_sample_t *)calloc(RD_PERF_LOG_CAP, sizeof *perf_ring);
+        if (!perf_ring)
+            return;
+        perf_head = 0u;
+        perf_count = 0u;
+        perf_seq = 0u;
+    }
+    dst = &perf_ring[perf_head];
+    dst->tick = ++perf_seq;
+    dst->scene_time = stime;
+    dst->sim_actors = sim;
+    dst->frozen_actors = frz;
+    dst->movers = mov;
+    dst->step_us = step_us;
+    dst->substeps = substeps;
+    perf_head = (perf_head + 1u) % RD_PERF_LOG_CAP;
+    if (perf_count < RD_PERF_LOG_CAP)
+        ++perf_count;
+}
+
+static void cmd_ragdoll_perf_dump(void)
+{
+    const char *arg = (g_host.cmd_argc && g_host.cmd_argv && g_host.cmd_argc() >= 2)
+        ? g_host.cmd_argv(1) : NULL;
+    perf_log_flush(arg, 1);
+}
 
 typedef struct {
     const char *name;
@@ -1170,6 +1275,8 @@ static void reset_client_runtime(int reset_tracker)
 
 static void destroy_runtime(void)
 {
+    if (perf_count > 0u)
+        perf_log_flush(NULL, 0);
     if (game)
         game->BindServices(NULL);
     sp_clear_all();
@@ -1186,6 +1293,20 @@ static int register_bank(rd_runtime *r, const rd_model_variant *bank, uint32_t n
             return 0;
     }
     return 1;
+}
+
+static int bridge_water_query(void *ctx, const double point_m[3])
+{
+    float p[3];
+    int contents;
+    (void)ctx;
+    if (!g_host.cm_point_contents)
+        return 0;
+    p[0] = (float)(point_m[0] / rd_thug_runtime_asset.metres_per_unit);
+    p[1] = (float)(point_m[1] / rd_thug_runtime_asset.metres_per_unit);
+    p[2] = (float)(point_m[2] / rd_thug_runtime_asset.metres_per_unit);
+    contents = g_host.cm_point_contents(p, 0);
+    return (contents & MASK_WATER) != 0;
 }
 
 static int ensure_runtime(void)
@@ -1209,8 +1330,8 @@ static int ensure_runtime(void)
     config.friction = 0.7;
     config.contact_cfm = 1e-7;
     config.contact_erp = 0.2;
-    config.substeps = 2;
-    config.iterations = 40;
+    config.substeps = 1;
+    config.iterations = 20;
 
     clip_mode = clips_wanted();
     plane_budget = planes_wanted();
@@ -1226,6 +1347,7 @@ static int ensure_runtime(void)
         runtime_failed = 1;
         return 0;
     }
+    rd_runtime_set_water_query(runtime, bridge_water_query, NULL);
 
     {
         uint32_t n = 0;
@@ -1998,6 +2120,7 @@ void rd_joy_init(void)
 
     cl_ragdoll = g_host.cvar_get("cl_ragdoll", "1", CVAR_ARCHIVE);
     cl_ragdoll_debug = g_host.cvar_get("cl_ragdoll_debug", "0", 0);
+    cl_ragdoll_perf_log = g_host.cvar_get("cl_ragdoll_perf_log", "0", 0);
     cl_ragdoll_clipbrushes = g_host.cvar_get("cl_ragdoll_clipbrushes", "0", CVAR_ARCHIVE);
     cl_ragdoll_brushplanes = g_host.cvar_get("cl_ragdoll_brushplanes", "32", CVAR_ARCHIVE);
     cl_ragdoll_brusherror = g_host.cvar_get("cl_ragdoll_brusherror", "1", CVAR_ARCHIVE);
@@ -2013,6 +2136,7 @@ void rd_joy_init(void)
 
     g_host.cmd_add("ragdoll_status", cmd_ragdoll_status);
     g_host.cmd_add("ragdoll_reset", cmd_ragdoll_reset);
+    g_host.cmd_add("ragdoll_perf_dump", cmd_ragdoll_perf_dump);
     g_host.cmd_add("cl_ragdoll_tuning", cmd_ragdoll_tuning);
     g_host.cmd_add("cl_ragdoll_reset_tuning", cmd_ragdoll_reset);
     g_host.cmd_add("cl_ragdoll_save_tuning", cmd_ragdoll_save_tuning);
@@ -2034,6 +2158,13 @@ void rd_joy_init(void)
 void rd_joy_shutdown(void)
 {
     destroy_runtime();
+    free(perf_ring);
+    perf_ring = NULL;
+    perf_head = 0u;
+    perf_count = 0u;
+    perf_seq = 0u;
+    perf_was_enabled = 0;
+    perf_last_val[0] = 0;
     if (mp_tracker_ready) {
         rd_mp_tracker_destroy(&mp_tracker);
         mp_tracker_ready = 0;
@@ -3228,7 +3359,42 @@ void rd_joy_before_render(double cl_time_sec, const void *entities, int count)
 
     sync_inline_models();
 
-    advanced = rd_runtime_frame(runtime, scene_time, scene_serial);
+    {
+        const char *perf_str = cl_ragdoll_perf_log ? HOST_CVAR_STR(cl_ragdoll_perf_log) : "";
+        int perf_on = perf_val_enabled(perf_str);
+        if (perf_was_enabled && (!perf_on || strcmp(perf_last_val, perf_str) != 0)) {
+            if (perf_count > 0u)
+                perf_log_flush(perf_last_val, 0);
+        }
+        if (perf_on) {
+            LARGE_INTEGER q0, q1;
+            if (perf_qpc_freq.QuadPart <= 0)
+                QueryPerformanceFrequency(&perf_qpc_freq);
+            if (!perf_was_enabled || strcmp(perf_last_val, perf_str) != 0)
+                snprintf(perf_last_val, sizeof perf_last_val, "%s", perf_str);
+            perf_was_enabled = 1;
+            QueryPerformanceCounter(&q0);
+            advanced = rd_runtime_frame(runtime, scene_time, scene_serial);
+            QueryPerformanceCounter(&q1);
+            if (advanced && perf_qpc_freq.QuadPart > 0) {
+                unsigned int fsteps = 0u, fsub = 0u;
+                int fskip = 0;
+                rd_runtime_last_step_info(runtime, &fsteps, &fsub, &fskip);
+                if (fsteps > 0u || fskip) {
+                    uint32_t sim = 0u, frz = 0u;
+                    double frame_us = (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)perf_qpc_freq.QuadPart;
+                    double step_us = (fsteps > 0u) ? (frame_us / (double)fsteps) : frame_us;
+                    uint32_t substeps = (fsteps > 0u) ? (uint32_t)((fsub + fsteps / 2u) / fsteps) : 0u;
+                    rd_runtime_population(runtime, &sim, &frz);
+                    perf_log_record(scene_time, sim, frz, rd_runtime_movers(runtime), step_us, substeps);
+                }
+            }
+        } else {
+            perf_was_enabled = 0;
+            perf_last_val[0] = 0;
+            advanced = rd_runtime_frame(runtime, scene_time, scene_serial);
+        }
+    }
     if (!advanced) {
         runtime_failed = 1;
         renderer->Clear();
@@ -3461,7 +3627,7 @@ static void flush_pending_gibs(double now)
                     uint32_t cur_inv[3] = {0u, 0u, 0u}, new_inv[3] = {0u, 0u, 0u};
                     float gpts[5][3], gdirs[5][3];
                     int rmask = 0, removed = 0;
-                    float dvec[3];
+                    float dvec[3], vxy_len, tick_sec;
                     double falloff, eff_kick;
                     int ax, cidx = best_alive->alive_skinnum & 0xff;
 
@@ -3506,14 +3672,27 @@ static void flush_pending_gibs(double now)
                         sc->flags = slot_lighting[best_alive_slot].flags;
                     }
                     sc->birth_time = now;
+                    tick_sec = (float)rd_mp_tick_interval(&mp_tracker);
+                    if (tick_sec < 0.005f || tick_sec > 0.25f)
+                        tick_sec = 0.1f;
                     for (ax = 0; ax < 3; ++ax) {
                         sc->origin[ax] = best_alive->alive_origin[ax];
                         sc->death_origin[ax] = best_alive->alive_origin[ax];
                         sc->pre_velocity[ax] = best_alive->alive_velocity[ax];
-                        sc->prev_origin[ax] = sc->origin[ax] - sc->pre_velocity[ax] * 0.1f;
                         sc->angles[ax] = best_alive->alive_angles[ax];
                         snprintf(sc->model_names[ax], sizeof sc->model_names[ax], "%s", mnames[ax]);
                     }
+                    vxy_len = (float)sqrt((double)sc->pre_velocity[0] * (double)sc->pre_velocity[0] +
+                        (double)sc->pre_velocity[1] * (double)sc->pre_velocity[1]);
+                    if (vxy_len > 600.0f) {
+                        float vscale = 600.0f / vxy_len;
+                        sc->pre_velocity[0] *= vscale;
+                        sc->pre_velocity[1] *= vscale;
+                    }
+                    if (sc->pre_velocity[2] > 400.0f) sc->pre_velocity[2] = 400.0f;
+                    if (sc->pre_velocity[2] < -400.0f) sc->pre_velocity[2] = -400.0f;
+                    for (ax = 0; ax < 3; ++ax)
+                        sc->prev_origin[ax] = sc->origin[ax] - sc->pre_velocity[ax] * tick_sec;
 
                     memset(&ev_open, 0, sizeof ev_open);
                     ev_open.version = RD_BRIDGE_VERSION;

@@ -1167,7 +1167,13 @@ static void update_tick_interval(rd_mp_tracker *t, uint32_t server_tick, double 
         if (est > 0.0) {
             if (t->tick_hist_count >= 4u) {
                 for (k = 0u; k < 4u; ++k) {
-                    if (fabs(est - canonical[k]) <= 0.12 * canonical[k]) {
+                    if (k == 3u) {
+                        /* Non-overlapping 40 Hz snap window [0.0205, 0.0285] keeps >=4.8ms margin from 30 Hz. */
+                        if (est >= 0.0205 && est <= 0.0285) {
+                            est = canonical[k];
+                            break;
+                        }
+                    } else if (fabs(est - canonical[k]) <= 0.12 * canonical[k]) {
                         est = canonical[k];
                         break;
                     }

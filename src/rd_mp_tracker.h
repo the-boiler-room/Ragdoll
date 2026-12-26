@@ -10,7 +10,7 @@
 #define RD_MP_RECENT_HIT_CAP 128
 #define RD_MP_PENDING_IMPACT_CAP 64
 #define RD_MP_EXT_CAP 32
-#define RD_MP_TICK_HIST_CAP 16
+#define RD_MP_TICK_HIST_CAP 32
 #define RD_MP_ORPHAN_CAP 32
 
 typedef struct {

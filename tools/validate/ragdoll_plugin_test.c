@@ -1921,6 +1921,52 @@ static void run_phase2_lifecycle_and_camera_tests(const kpx_ragdoll_plugin_t *ap
     }
     g_mock_cam_wall_enabled = 0;
 
+    /* 2b. Phase 4 live ODE timing CSV telemetry (cl_ragdoll_perf_log auto-flush) */
+    {
+        const char *csv_path = "build-opt\\perf_telemetry_selftest.csv";
+        FILE *pf = NULL;
+        char hdr[160] = {0}, line[160] = {0};
+        int rows = 0, valid_rows = 0;
+        remove(csv_path);
+        mock_cvar_set("cl_ragdoll_perf_log", csv_path);
+        for (step = 0; step < 6; ++step) {
+            g_now += 0.025; g_sframe++;
+            api->scene_clear(); g_render_ent_count = 0;
+            api->begin_snapshot((uint32_t)g_sframe, g_now);
+            api->observe_entity(1u, 1, 32, 255, 0, 0, 236, org, org[2], ang0, 0.0f, inv0, mnames);
+            bind_player_parts(api, 1u, org, ang0, 236);
+            api->end_snapshot();
+            api->before_render(g_now, g_render_ents, g_render_ent_count);
+        }
+        mock_cvar_set("cl_ragdoll_perf_log", "0");
+        g_now += 0.025; g_sframe++;
+        api->scene_clear(); g_render_ent_count = 0;
+        api->begin_snapshot((uint32_t)g_sframe, g_now);
+        api->observe_entity(1u, 1, 32, 255, 0, 0, 236, org, org[2], ang0, 0.0f, inv0, mnames);
+        bind_player_parts(api, 1u, org, ang0, 236);
+        api->end_snapshot();
+        api->before_render(g_now, g_render_ents, g_render_ent_count);
+        pf = fopen(csv_path, "rb");
+        check(pf != NULL, "cl_ragdoll_perf_log auto-flushes CSV on 1->0 transition");
+        if (pf) {
+            if (fgets(hdr, (int)sizeof hdr, pf)) {
+                check(strncmp(hdr, "tick,scene_time,sim_actors,frozen_actors,movers,step_us,substeps", 64) == 0,
+                    "cl_ragdoll_perf_log CSV header matches Phase 4 capture_tools schema");
+            }
+            while (fgets(line, (int)sizeof line, pf)) {
+                unsigned int tk = 0u, sim = 0u, frz = 0u, mov = 0u, sub = 0u;
+                double st = 0.0, su = -1.0;
+                ++rows;
+                if (sscanf(line, "%u,%lf,%u,%u,%u,%lf,%u", &tk, &st, &sim, &frz, &mov, &su, &sub) == 7 &&
+                    sim >= 1u && su >= 0.0 && su < 1e7)
+                    ++valid_rows;
+            }
+            fclose(pf);
+        }
+        check(rows >= 5 && valid_rows == rows, "cl_ragdoll_perf_log emits valid per-tick ODE timing rows");
+        remove(csv_path);
+    }
+
     /* 3. Same-map C.R.A.S.H. round reset clears actors without full world rebuild */
     api->client_map("maps/p2_lifecycle.bsp");
     check(api->has_actor(1u) == 0, "same-map client_map() purges live corpses immediately");
