@@ -2432,7 +2432,7 @@ static void lethal_impulse(rd_runtime *r,rd_runtime_actor *a,const rd_scene_bind
         }
         if(vertical&&full_mass>0){double delta[3]={0,0,vertical/full_mass};rd_physics_add_velocity(a->body,delta);
             if(event->impact_radial)a->free_vertical=1;
-            rd_physics_actor_release_vertical(a->body);
+            if(event->impact_radial||fabs(delta[2])>3.5)rd_physics_actor_release_vertical(a->body);
             a->impact_velocity[2]+=delta[2];}
         else if(event->impact_radial&&event->impact_delta_valid&&
                 redir_delta[2]*eff_scale*verticalscale>0.0){
@@ -2716,7 +2716,8 @@ int rd_runtime_mesh_for_models(rd_runtime *r,const rd_scene_binding *binding,con
                 /* A recorded launch is physical before the SDK can express
                  * it in the next snapshot's root position. */
                 if((early||(event->impact_valid&&event->impact_delta_valid&&binding->motion.tick>=event->server_tick&&binding->motion.tick-event->server_tick<=1u))&&
-                   event->impact_valid&&fabs(event->velocity[2]*asset->metres_per_unit+a->impact_velocity[2])>1e-9){
+                   event->impact_valid&&
+                   (event->impact_radial||fabs(event->velocity[2]*asset->metres_per_unit+a->impact_velocity[2])>3.5)){
                     if(event->impact_radial)a->free_vertical=1;
                     rd_physics_actor_release_vertical(a->body);
                 }

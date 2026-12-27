@@ -122,6 +122,7 @@ struct rd_physics_actor_s {
     double muscle_axes[RD_SKIN_MAX_BODIES][3][3];
 #endif
     int reference_valid,supported,next_supported,free_vertical,free_horizontal;
+    unsigned int support_grace;
     double reference_fraction;
     double root_step_origin[3];
     int carrier_valid,carrier_pure;
@@ -467,7 +468,6 @@ static int actor_gravity(rd_physics_world *w,rd_physics_actor *a,double dt)
     double g=age<a->gravity.time1?a->gravity.gravity1:
         age<a->gravity.time1+a->gravity.time2?a->gravity.gravity2:1;
     unsigned int i;if(g!=a->gravity_last){wake_actor(a);a->gravity_last=g;}
-    if(g!=1)a->free_vertical=1;
     if(g!=1){
         wake_actor(a);
         for(i=0;i<a->rig.body_count;++i)
@@ -1964,8 +1964,9 @@ static int apply_control(rd_physics_actor *actor,unsigned int index,const double
      * accumulate external torques on steps where ODE does not integrate them. */
     if(!dBodyIsEnabled(child) && !dBodyIsEnabled(parent)) return 1;
     /* Light implicit pair joint viscosity (0 LCP rows, conserves pair angular momentum):
-     * loose natural swing inside the legal cone, crisp stop damping at the boundary. */
-    if(actor->rig.body_count>=6){
+     * loose natural swing inside the legal cone for free ragdolls, crisp stop damping at
+     * the boundary without dragging active death-animation muscles. */
+    if(actor->rig.body_count>=6&&(active_mode==1||!actor->muscles[index])){
         double c_joint=(active_mode==1)?10.0:2.5;
         double decay=1.0-exp(-c_joint*dt);
         dMass mc,mp;
@@ -2084,7 +2085,7 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
     double projected_delta[3];
 #endif
     unsigned int j,region=i==0||i==1?1:i==2?2:i<=5?3:i<=8?4:i<=11?5:6;
-    const rd_physics_body *b=a->rig.bodies+i;double cap;
+    const rd_physics_body *b=a->rig.bodies+i;double cap,eff_bal=1.0;
 #ifdef KP_RAGDOLL_MOTION_CANDIDATE
     /* Candidate profile: the measured 32-Hz angular controller. Root linear
      * tracking is unchanged. Diagnostic selectors cannot override this path. */
@@ -2133,35 +2134,55 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
             cap*=flinch_scale;
         }
     }else{
-        double qb[4],tilt_err,launch_scale=1.0,eff_bal;
-        rotation_error(rd_dquat(dBodyGetQuaternion(a->bodies[0]),qb),reference_rotation(a,0),error);
+        double qb[4],tilt_err,launch_scale=1.0;
+        const double *qref=reference_rotation(a,0);
+        double up_l[3]={0.0,0.0,1.0},ub[3],uref[3],udot;
+        rotation_error(rd_dquat(dBodyGetQuaternion(a->bodies[0]),qb),qref,error);
         velocity=reference_angular_delta(a,0);
         for(j=0;j<a->rig.body_count;++j)if(a->bodies[j])total+=a->rig.bodies[j].mass;
         cap=total*length(w->config.gravity)*.5*a->tuning.effort*strength;
-        /* Monotonic root-balance collapse: once a knockdown/contact tips the pelvis
-         * past 38..68 deg from the authored pose, yield the world-space righting hand
-         * permanently so fallen corpses never flip back over while internal limbs keep
-         * finishing the death pose naturally. Normal running deaths (<35 deg) stay full. */
-        tilt_err=length(error);
-        if(tilt_err>0.6632251157578453){
-            double u=(tilt_err-0.6632251157578453)/(1.1868238913561442-0.6632251157578453);
+        /* Monotonic up-vector root-balance collapse: measure the worst vertical tilt
+         * of both pelvis (body 0) and chest (body 1) relative to the authored pose
+         * (ignoring pure yaw spin from shoulder hits!) and yield world-space righting
+         * permanently once knocked down past 46..74 deg so fallen corpses never flip
+         * back upright while staggering/recoiling deaths stay strong and crisp. */
+        rotate(qb,up_l,ub);
+        rotate(qref,up_l,uref);
+        udot=dot(ub,uref);
+        if(udot>1.0)udot=1.0;
+        if(udot<-1.0)udot=-1.0;
+        tilt_err=acos(udot);
+        if(a->rig.body_count>=2u&&a->bodies[1]){
+            double qc[4],uc[3],ucref[3],cdot,ctilt;
+            const double *qcref=reference_rotation(a,1);
+            rd_copy_dquat(qc,dBodyGetQuaternion(a->bodies[1]));
+            rotate(qc,up_l,uc);
+            rotate(qcref,up_l,ucref);
+            cdot=dot(uc,ucref);
+            if(cdot>1.0)cdot=1.0;
+            if(cdot<-1.0)cdot=-1.0;
+            ctilt=acos(cdot);
+            if(ctilt>tilt_err)tilt_err=ctilt;
+        }
+        if(tilt_err>0.8028514559173915){
+            double u=(tilt_err-0.8028514559173915)/(1.2915436464758039-0.8028514559173915);
             double target_bal;
             if(u>1.0)u=1.0;
             target_bal=1.0-u*u*(3.0-2.0*u);
             if(target_bal<1e-4)target_bal=0.0;
             if(target_bal<a->root_balance)a->root_balance=target_bal;
         }
-        /* High-impact free-horizontal launches (shotgun/HMG/blasts > ~345 u/s, above normal
-         * 300 u/s running speed) also soften world-space upright stiffness so blasted bodies
-         * pitch naturally instead of snapping upright in mid-air. */
+        /* High-speed free-horizontal blasts (> 433 u/s = 11.0 m/s) soften world-space
+         * upright stiffness so point-blank shotgun/rocket blasts pitch and tumble naturally,
+         * while pistol, Tommygun, and HMG kills (200..400 u/s) keep full animation weight. */
         if(a->free_horizontal){
             double v0[3],vh;
             rd_copy_dvec3(v0,dBodyGetLinearVel(a->bodies[0]));
             vh=hypot(v0[0],v0[1]);
-            if(vh>8.8){
-                double lu=(vh-8.8)/(15.0-8.8);
+            if(vh>11.0){
+                double lu=(vh-11.0)/(17.5-11.0);
                 if(lu>1.0)lu=1.0;
-                launch_scale=1.0-0.80*lu;
+                launch_scale=1.0-0.70*lu;
             }
         }
         eff_bal=a->root_balance*launch_scale;
@@ -2176,7 +2197,7 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
         double d=2*inertia*omega*a->tuning.damping,denominator;
         double maximum=1,limit=cap/sqrt(3.0);
         int group=(int)j*dParamGroup;double local_axis[3]={0,0,0};local_axis[j]=1;
-        if(!i){k*=a->root_balance;d*=a->root_balance;}
+        if(!i){k*=eff_bal;d*=eff_bal;}
         denominator=d+dt*k;
         if(i){unsigned int axis_index;maximum=0;
             for(axis_index=0;axis_index<3;++axis_index)if(b->joint.motor_effort[axis_index]>maximum)maximum=b->joint.motor_effort[axis_index];
@@ -2224,23 +2245,51 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
                 (a->reference[1][0].position[j]-a->reference[0][0].position[j]);
             double p=a->root_step_origin[j]+a->reference_fraction*ref_delta;
             double speed=ref_delta/RD_STEP_SECONDS;
-            double basis[3]={0,0,0};int group=(int)j*dParamGroup;basis[j]=1;
+            double basis[3]={0,0,0};int group=(int)j*dParamGroup;
+            int axis_free;
+            double g_eff=a->gravity_last>0.0?a->gravity_last:0.0;
+            double limit,ff_scale=1.0;
+            basis[j]=1;
             if(a->carrier_valid&&j<2){p+=a->carrier_offset[j];speed+=a->carrier_velocity[j];}
             dJointSetLMotorAxis(a->root_linear,(int)j,0,basis[0],basis[1],basis[2]);
-            /* Authored translation continues through takeoff. Contact loss
-             * must not drop its horizontal motion or jump trajectory.
-             * Explicit gravity/pop overrides release vertical drive. */
-            int axis_free=(j==2)?a->free_vertical:a->free_horizontal;
-            double limit=denominator>0&&!axis_free?linear_cap*8/sqrt(3.0):0;
+            /* For free-horizontal (MP/combat) deaths, vertical posture support is
+             * strictly ground-aware and weight-capped: zero hover in mid-air (rooftops/ledges),
+             * zero interference with upward death hops, and any normal force relieved by
+             * the vertical posture motor is restored as pure dissipative Coulomb floor
+             * braking across the rig so sliding stops honestly with zero air-hockey glide. */
+            if(j==2&&a->free_horizontal){
+                int ground_supported=(a->supported||a->support_grace>0u)?1:0;
+                double v0[3],raw_limit=linear_cap*8/sqrt(3.0);
+                double z_cap=0.62*total*fabs(w->config.gravity[2])*g_eff*eff_bal;
+                rd_copy_dvec3(v0,dBodyGetLinearVel(a->bodies[0]));
+                if(z_cap>raw_limit)z_cap=raw_limit;
+                axis_free=(a->free_vertical||!ground_supported||eff_bal<0.05||g_eff<=0.0||v0[2]>speed+0.15)?1:0;
+                limit=denominator>0&&!axis_free?z_cap:0;
+                ff_scale=0.56*g_eff;
+                if(!axis_free&&limit>0.0&&w->config.friction>0.0&&total>0.0){
+                    double vh=hypot(v0[0],v0[1]);
+                    if(vh>1e-3){
+                        double a_fric=w->config.friction*(0.52*fabs(w->config.gravity[2])*g_eff*eff_bal);
+                        double max_a=vh/dt;
+                        double ux=v0[0]/vh,uy=v0[1]/vh;
+                        unsigned int bi;
+                        if(a_fric>max_a)a_fric=max_a;
+                        for(bi=0;bi<a->rig.body_count;++bi)if(a->bodies[bi]&&dBodyIsEnabled(a->bodies[bi])){
+                            double bm=a->rig.bodies[bi].mass;
+                            dBodyAddForce(a->bodies[bi],-bm*a_fric*ux,-bm*a_fric*uy,0.0);
+                        }
+                    }
+                }
+            }else{
+                axis_free=(j==2)?a->free_vertical:a->free_horizontal;
+                limit=denominator>0&&!axis_free?linear_cap*8/sqrt(3.0):0;
+                ff_scale=g_eff;
+            }
             if(!finite_value(denominator)||!finite_value(limit))return 0;
             dJointSetLMotorParam(a->root_linear,group+dParamFMax,limit);
             if(denominator>0&&strength>0){
                 double cfm=1/(strength*denominator);
-                /* Feed forward the assembly's weight through the motor's
-                 * compliance. Otherwise gravity creates a persistent speed
-                 * error even when following an unobstructed authored jump.
-                 * Explicit vertical/gravity overrides release this motor. */
-                if(j==2&&!a->free_vertical)speed-=total*w->config.gravity[j]/(strength*denominator);
+                if(j==2&&!axis_free)speed-=ff_scale*total*w->config.gravity[j]/(strength*denominator);
                 speed+=k*(p-dBodyGetPosition(a->bodies[0])[j])/denominator;
                 if(!finite_value(speed)||!finite_value(cfm))return 0;
                 dJointSetLMotorParam(a->root_linear,group+dParamVel,speed);
@@ -2727,6 +2776,8 @@ static int finish_actor_substep(rd_physics_world *world,rd_physics_actor *actor,
 #endif
     actor->age+=dt;
     actor->supported=actor->next_supported;
+    if(actor->next_supported)actor->support_grace=2u;
+    else if(actor->support_grace>0u)--actor->support_grace;
 #if defined(RD_SPEED_PEAK_PROBE) && !defined(RD_SPEED_PEAK_ONLY)
     trace_landing(actor,dt);
 #endif

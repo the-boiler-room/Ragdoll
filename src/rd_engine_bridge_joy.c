@@ -1760,7 +1760,11 @@ static int joy_mesh_cb(const rd_scene_binding *binding, const void *entity, cons
                 mdx, mdx_bytes, vertices, points, normals)) {
             if (!sp_hit) {
                 rd_runtime_release_horizontal(runtime, &event.key);
-                rd_runtime_release_vertical(runtime, &event.key);
+                if (event.impact_radial ||
+                    event.velocity[2] > 140.0f ||
+                    (event.impact_valid && event.impact_delta_valid && event.impact_delta[2] > 140.0f)) {
+                    rd_runtime_release_vertical(runtime, &event.key);
+                }
             } else {
                 const rd_runtime_asset *asset = rd_runtime_find_model_tuple(runtime, &binding->key, event.rig, names);
                 const rd_runtime_clip *clip = asset ? rd_runtime_asset_clip(asset, event.clip) : NULL;
