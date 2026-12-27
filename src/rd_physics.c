@@ -1545,7 +1545,7 @@ rd_physics_actor *rd_physics_add_actor_at_age(rd_physics_world *world,const rd_p
             if((double)masses[i].I[5]>max_I)max_I=(double)masses[i].I[5];
             if((double)masses[i].I[10]>max_I)max_I=(double)masses[i].I[10];
         }
-        floor_I=max_I/120.0;
+        floor_I=max_I/55.0;
         if(floor_I>0){
             for(i=0;i<rig->body_count;++i){
                 if((double)masses[i].I[0]<floor_I)masses[i].I[0]=(dReal)floor_I;
@@ -1803,7 +1803,7 @@ int rd_physics_impulse(rd_physics_actor *actor,unsigned int body,const double *p
         piv_m[0]=r_piv[1]*impulse[2]-r_piv[2]*impulse[1];
         piv_m[1]=r_piv[2]*impulse[0]-r_piv[0]*impulse[2];
         piv_m[2]=r_piv[0]*impulse[1]-r_piv[1]*impulse[0];
-        for(i=0;i<3;++i)moment[i]+=0.85*piv_m[i];
+        for(i=0;i<3;++i)moment[i]+=0.55*piv_m[i];
     }
     dBodyVectorFromWorld(target,moment[0],moment[1],moment[2],local_moment);
     /* Bodies use the centered capsule mass tensor from dMassSetCapsuleTotal. */
@@ -1811,14 +1811,16 @@ int rd_physics_impulse(rd_physics_actor *actor,unsigned int body,const double *p
     dBodyVectorToWorld(target,local_moment[0],local_moment[1],local_moment[2],delta_angular);
     if(preserve_linear&&body>0){
         double dw_mag=length(delta_angular);
-        if(dw_mag>16.0){
-            double s=16.0/dw_mag;
+        int major_limb=(body==1u||body==2u||
+            (actor->rig.body_count>=12u&&(body==9u||body==10u||body==12u||body==13u)));
+        if(dw_mag>8.5){
+            double s=8.5/dw_mag;
             for(i=0;i<3;++i)delta_angular[i]*=s;
-            dw_mag=16.0;
+            dw_mag=8.5;
         }
-        if(dw_mag>1.0){
+        if(major_limb&&dw_mag>1.0){
             actor->flinch_body=body;
-            actor->flinch_until=actor->age+0.16;
+            actor->flinch_until=actor->age+0.10;
         }
     }
     for(i=0;i<3;++i)angular[i]=dBodyGetAngularVel(target)[i]+delta_angular[i];
@@ -1884,8 +1886,8 @@ static int apply_control(rd_physics_actor *actor,unsigned int index,const double
         if(actor->drive_inertia[index][1]<min_I)min_I=actor->drive_inertia[index][1];
         if(actor->drive_inertia[index][2]<min_I)min_I=actor->drive_inertia[index][2];
         if(min_I<1e-6)min_I=1e-6;
-        /* Dimensionless compliance alpha=0.012 scaled by dt/I_eff -> scale-invariant across +-0.5! */
-        stop_cfm=0.012*dt/min_I;
+        /* Dimensionless compliance alpha=0.006 scaled by dt/I_eff -> crisp stops, scale-invariant across +-0.5! */
+        stop_cfm=0.006*dt/min_I;
         rotate(frame,err_axis,world_axis);
         if(!finite_value(stop_cfm)||!valid_vector(world_axis))return 0;
         dJointEnable(stop);
@@ -1898,12 +1900,11 @@ static int apply_control(rd_physics_actor *actor,unsigned int index,const double
         dJointSetAMotorParam(stop,dParamStopCFM,stop_cfm);
         if(active_mode==1){
             /* Cap ERP recovery speed to <=8 rad/s so large initial/impact breaches
-             * never fire elastic ricochet cannons, and apply a tiny 0.5-deg (0.009 rad)
-             * angular surface layer to ERP (matching ContactSurfaceLayer) while keeping
-             * the unilateral LoStop=0 hard block active from 0.005 deg -> eliminates
-             * resting limit-vs-floor chatter without loosening joint cones! */
+             * never fire elastic ricochet cannons, and apply a tiny 0.29-deg (0.005 rad)
+             * angular surface layer to ERP while keeping the unilateral LoStop=0 block
+             * active from 0.005 deg -> crisp limits with zero resting chatter. */
             double stop_erp=0.28;
-            double erp_n=n>0.009?(n-0.009):0.0;
+            double erp_n=n>0.005?(n-0.005):0.0;
             double max_n=(8.0*dt)/stop_erp;
             double eff_n=erp_n>max_n?max_n:erp_n;
             dJointSetAMotorParam(stop,dParamStopERP,stop_erp);
@@ -1916,9 +1917,10 @@ static int apply_control(rd_physics_actor *actor,unsigned int index,const double
     /* Disabled islands are still configured for contact wake-up, but must not
      * accumulate external torques on steps where ODE does not integrate them. */
     if(!dBodyIsEnabled(child) && !dBodyIsEnabled(parent)) return 1;
-    /* Implicit pair joint viscosity (0 LCP rows, conserves pair angular momentum). */
+    /* Light implicit pair joint viscosity (0 LCP rows, conserves pair angular momentum):
+     * loose natural swing inside the legal cone, crisp stop damping at the boundary. */
     if(actor->rig.body_count>=6){
-        double c_joint=(active_mode==1)?18.0:8.0;
+        double c_joint=(active_mode==1)?10.0:2.5;
         double decay=1.0-exp(-c_joint*dt);
         dMass mc,mp;
         double ic,ip,wc_r,wp_r,wc[3],wp[3],dw[3];
@@ -2081,7 +2083,7 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
         cap=b->joint.total_effort*a->tuning.effort*strength;
         if(a->flinch_body==i&&a->age<a->flinch_until){
             double rem=a->flinch_until-a->age;
-            double flinch_scale=rem>0.08?0.12:0.12+0.88*(1.0-rem/0.08);
+            double flinch_scale=rem>0.05?0.35:0.35+0.65*(1.0-rem/0.05);
             cap*=flinch_scale;
         }
     }else{
@@ -2516,12 +2518,6 @@ static void enforce_joint_limits_post_step(rd_physics_world *world,rd_physics_ac
         parent=actor->bodies[b->parent];
         if(!parent)continue;
         if(!dBodyIsEnabled(child)&&!dBodyIsEnabled(parent))continue;
-        /* Fast skip when pre-step error was 0, parent did not shift, and post-step relative spin is tiny. */
-        if(!shifted[b->parent]&&actor->stats[i].current_limit_error<=0.0){
-            const dReal *wc=dBodyGetAngularVel(child),*wp=dBodyGetAngularVel(parent);
-            double dwx=wc[0]-wp[0],dwy=wc[1]-wp[1],dwz=wc[2]-wp[2];
-            if(dwx*dwx+dwy*dwy+dwz*dwz<0.25)continue;
-        }
         rd_copy_dquat(qp,dBodyGetQuaternion(parent));
         rd_copy_dquat(qc,dBodyGetQuaternion(child));
         multiply(qp,b->parent_joint_rotation,pf);
@@ -2529,7 +2525,7 @@ static void enforce_joint_limits_post_step(rd_physics_world *world,rd_physics_ac
         inverse(pf,pfinv);
         multiply(pfinv,cf,rel);
         if(!rd_joint_limit_error_fast(&b->joint,rel,err,&n))continue;
-        max_over=(4.5+1.5*track_s)*d2r;
+        max_over=(1.5+1.0*track_s)*d2r;
         if(n>max_over){
             double corr=n-max_over;
             double ax_local[3],ax_world[3];
@@ -2537,11 +2533,6 @@ static void enforce_joint_limits_post_step(rd_physics_world *world,rd_physics_ac
             double depth_before,depth_after,out_n[3];
             double half,sh,dq[4],q_rel_new[4],cf_new[4],cinv[4],qc_new[4];
             dQuaternion dqn;
-            /* Smoothly ramp max projection step as tracking fades out (zero cliff at s->0). */
-            if(track_s>0.0){
-                double step_cap=(12.0-10.0*track_s)*d2r;
-                if(corr>step_cap)corr=step_cap;
-            }
             for(j=0;j<3;++j)ax_local[j]=err[j]/n;
             rd_copy_dvec3(pp,dBodyGetPosition(parent));
             rd_copy_dvec3(pc_old,dBodyGetPosition(child));

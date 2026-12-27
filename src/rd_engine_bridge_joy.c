@@ -1380,8 +1380,8 @@ static int ensure_runtime(void)
     config.friction = 0.7;
     config.contact_cfm = 1e-7;
     config.contact_erp = 0.2;
-    config.substeps = 1;
-    config.iterations = 20;
+    config.substeps = 2;
+    config.iterations = 28;
 
     clip_mode = clips_wanted();
     plane_budget = planes_wanted();

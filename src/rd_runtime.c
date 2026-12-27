@@ -1003,7 +1003,7 @@ static int wake_dormant(rd_runtime *r,rd_runtime_actor *a)
 static double actor_rolling(const rd_runtime *r,const rd_runtime_actor *a)
 {
     double length=r->rolling_friction*(1+a->sample.transform.scale);
-    if(a->retained==all_bodies(a->asset))length*=0.5;
+    if(a->retained==all_bodies(a->asset))length*=0.25;
     return length>1?1:length;
 }
 int rd_runtime_set_rolling_friction(rd_runtime *r,double length)
@@ -2383,21 +2383,27 @@ static void lethal_impulse(rd_runtime *r,rd_runtime_actor *a,const rd_scene_bind
      * strike. Feeding it through a small limb's inertia can create extreme
      * angular velocity while the intended lift is already applied below. */
     if(size>0)impulse[2]-=vertical;
-    /* Active-ragdoll localized limb reactivity (Candidate 2-A): when authored
-     * clip/global impulse_away is 0, deliver a momentum-preserving (preserve_linear=1)
-     * hit-zone impulse to the struck limb so headshots snap heads backward and
-     * legshots sweep shins forward with 0% CoM velocity error. */
+    /* Mass-scaled localized limb reactivity: when authored clip/global impulse_away
+     * is 0, deliver a subtle momentum-preserving (preserve_linear=1) hit-zone recoil
+     * scaled by struck limb mass so head/leg hits react anatomically without violently
+     * whipping light hands, feet, or forearms into extreme joint-cone corners. */
     if(!event->impact_radial&&eff_scale>0&&event->impact_kick*kickscale>0){
         double rem=sqrt(impulse[0]*impulse[0]+impulse[1]*impulse[1]+impulse[2]*impulse[2]);
         double dlen=sqrt(direction[0]*direction[0]+direction[1]*direction[1]+direction[2]*direction[2]);
         if(rem<=1e-9&&finite_value(dlen)&&dlen>1e-12){
             double kick_eff=event->impact_kick*kickscale*eff_scale;
-            double zone_mult=0.85,local_mag;
+            double limb_mass=(body<a->asset->bodies)?a->asset->rig->bodies[body].mass:5.0;
+            double mass_factor=limb_mass/5.0,zone_mult=0.75,local_mag,max_mag;
+            if(mass_factor<0.12)mass_factor=0.12;
+            if(mass_factor>1.0)mass_factor=1.0;
             if(kick_eff>250.0)kick_eff=250.0;
             if(body==2u)zone_mult=1.15;
-            else if(a->asset->bodies>=12u&&body>=9u)zone_mult=1.25;
-            else if(body==0u)zone_mult=0.60;
-            local_mag=kick_eff*0.14*zone_mult;
+            else if(a->asset->bodies>=12u&&(body==9u||body==10u||body==12u||body==13u))zone_mult=1.10;
+            else if(body==0u)zone_mult=0.50;
+            else if(limb_mass<1.6)zone_mult=0.55;
+            local_mag=kick_eff*0.085*zone_mult*mass_factor;
+            max_mag=limb_mass*2.2;
+            if(local_mag>max_mag)local_mag=max_mag;
             for(i=0;i<3;++i)impulse[i]=(direction[i]/dlen)*local_mag;
             size=local_mag;
         }
