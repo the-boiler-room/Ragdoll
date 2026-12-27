@@ -95,6 +95,9 @@ typedef struct kpx_ragdoll_host_s {
 
     /* Optional (v0.4.21+): enumerate active solid inline BSP brush entities (*1..*N) in cl.frame. */
     int (*client_enum_inline_entities)(kpx_ragdoll_inline_ent_cb_t cb, void *user);
+
+    /* Optional (v0.4.22+): authoritative server tick rate (10..100 Hz) from \x7Fp fps, or 0 if unknown. */
+    int (*client_sv_fps)(void);
 } kpx_ragdoll_host_t;
 
 typedef struct kpx_ragdoll_plugin_s {

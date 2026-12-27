@@ -40,8 +40,10 @@ static int rd_world_brush_cb(int contents, const double *planes, unsigned int si
     if (ctx->count >= ctx->capacity)
         return 0;
     shape = ctx->storage + ctx->count;
-    if (!rd_brush_proxy(planes, side_count, 1e-6 / ctx->scale, ctx->options, shape, &proxy))
-        return 0;
+    if (!rd_brush_proxy(planes, side_count, 1e-6 / ctx->scale, ctx->options, shape, &proxy)) {
+        memset(shape, 0, sizeof *shape);
+        return 1;
+    }
     ctx->stats->input_planes += proxy.input_planes;
     ctx->stats->collision_planes += shape->plane_count;
     if (proxy.input_planes > ctx->stats->max_input_planes)

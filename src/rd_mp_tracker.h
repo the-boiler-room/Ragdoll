@@ -10,7 +10,8 @@
 #define RD_MP_RECENT_HIT_CAP 128
 #define RD_MP_PENDING_IMPACT_CAP 64
 #define RD_MP_EXT_CAP 32
-#define RD_MP_TICK_HIST_CAP 16
+#define RD_MP_TICK_HIST_CAP 32
+#define RD_MP_ORPHAN_CAP 32
 
 typedef struct {
     uint32_t tick;
@@ -30,6 +31,7 @@ typedef struct {
 #define RD_MP_WCLASS_BAZOOKA 6
 #define RD_MP_WCLASS_MELEE 7
 #define RD_MP_WCLASS_FLAME 8
+#define RD_MP_WCLASS_SNIPER 9
 
 #define RD_KP_EV_PLAYER_TELEPORT 22
 #define RD_KP_EV_OTHER_TELEPORT 23
@@ -54,6 +56,7 @@ typedef int (*rd_mp_retire_fn)(void *ctx, const rd_entity_key *key, uint32_t ori
     uint32_t rig, uint32_t clip, int frame, int skinnum,
     const float origin[3], const float angles[3], float scale,
     const uint32_t invisible_objects[3], const char *const model_names[3]);
+typedef void (*rd_mp_round_reset_fn)(void *ctx);
 
 typedef struct {
     int active;
@@ -85,8 +88,11 @@ typedef struct {
     float start_z;
     float last_z;
     double last_z_time;
+    uint32_t last_z_tick;
     float sink_base_z;
     int small_drop_count;
+    double small_drop_time;
+    double last_drop_rate;
     uint32_t anim_tick;
     int anim_frame;
     int anim_prev_frame;
@@ -207,6 +213,8 @@ typedef struct {
     uint32_t packet_seq;
     double time;
     int shooter_entnum;
+    float shooter_origin[3];
+    int shooter_origin_valid;
     int dir_valid;
     int te_type;
     double fallback_kick;
@@ -236,6 +244,7 @@ typedef struct {
     uint32_t server_tick;
     double now;
     double tick_interval;
+    double host_tick_interval;
     rd_mp_tick_sample tick_hist[RD_MP_TICK_HIST_CAP];
     uint32_t tick_hist_head;
     uint32_t tick_hist_count;
@@ -255,16 +264,26 @@ typedef struct {
     void *blast_radii_ctx;
     rd_mp_retire_fn retire_fn;
     void *retire_ctx;
+    rd_mp_round_reset_fn round_reset_fn;
+    void *round_reset_ctx;
     int client_dismember_enabled;
+    int snap_player_teleports;
+    int snap_dead_respawns;
+    int snap_had_bodyque;
+    int snap_seen_bodyque;
     uint32_t packet_seq;
     rd_mp_pending_impact pending_impacts[RD_MP_PENDING_IMPACT_CAP];
     uint32_t pending_impact_count;
     rd_mp_ext_corpse ext_corpses[RD_MP_EXT_CAP];
+    rd_entity_key orphan_keys[RD_MP_ORPHAN_CAP];
+    uint32_t orphan_count;
 } rd_mp_tracker;
 
 void rd_mp_tracker_init(rd_mp_tracker *t, uint32_t epoch);
 void rd_mp_tracker_reset(rd_mp_tracker *t, uint32_t epoch);
 void rd_mp_tracker_destroy(rd_mp_tracker *t);
+void rd_mp_tracker_set_sv_fps(rd_mp_tracker *t, int sv_fps);
+void rd_mp_tracker_set_round_reset_fn(rd_mp_tracker *t, rd_mp_round_reset_fn fn, void *ctx);
 void rd_mp_tracker_set_weapon_kick(rd_mp_tracker *t, rd_mp_weapon_kick_fn fn, void *ctx);
 void rd_mp_tracker_set_gib_fn(rd_mp_tracker *t, rd_mp_gib_fn fn, void *ctx);
 void rd_mp_tracker_set_blast_radii_fn(rd_mp_tracker *t, rd_mp_blast_radii_fn fn, void *ctx);
@@ -332,6 +351,8 @@ void rd_mp_record_muzzle(rd_mp_tracker *t, int entnum, const float origin[3], co
 void rd_mp_record_muzzle_ex(rd_mp_tracker *t, int entnum, const float origin[3], const float angles[3],
     int weapon, int silenced, int origin_is_eye, int is_melee, double now);
 void rd_mp_refresh_muzzle(rd_mp_tracker *t, int entnum, const float origin[3], const float angles[3]);
+void rd_mp_refresh_muzzle_origin(rd_mp_tracker *t, int entnum, const float origin[3]);
+void rd_mp_invalidate_muzzle(rd_mp_tracker *t, int entnum);
 void rd_mp_queue_bullet_impact(rd_mp_tracker *t, int te_type, const float pos[3], const float dir[3],
     int has_dir, double fallback_kick, double now);
 int rd_mp_flush_impacts(rd_mp_tracker *t, rd_runtime *r, double now);

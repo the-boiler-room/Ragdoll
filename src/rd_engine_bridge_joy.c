@@ -43,6 +43,7 @@ void rd_joy_set_host(const kpx_ragdoll_host_t *host)
 
 static void *cl_ragdoll;
 static void *cl_ragdoll_debug;
+static void *cl_ragdoll_perf_log;
 static void *cl_ragdoll_clipbrushes;
 static void *cl_ragdoll_brushplanes;
 static void *cl_ragdoll_brusherror;
@@ -52,6 +53,160 @@ static void *cl_ragdoll_rollingfriction;
 static void *cl_ragdoll_mp_profile_ver;
 static void *cl_ragdoll_worldcache;
 
+#define RD_PERF_LOG_CAP 32768u
+
+typedef struct {
+    uint32_t tick;
+    double scene_time;
+    uint32_t sim_actors;
+    uint32_t frozen_actors;
+    uint32_t movers;
+    double step_us;
+    uint32_t substeps;
+} rd_perf_sample_t;
+
+static rd_perf_sample_t *perf_ring;
+static uint32_t perf_head;
+static uint32_t perf_count;
+static uint32_t perf_seq;
+static int perf_was_enabled;
+static char perf_last_val[512];
+static LARGE_INTEGER perf_qpc_freq;
+
+static int perf_val_enabled(const char *s)
+{
+    return (s && s[0] && strcmp(s, "0") != 0) ? 1 : 0;
+}
+
+static int perf_resolve_path(const char *spec, char out[512])
+{
+    const char *gdir = (g_host.fs_gamedir) ? g_host.fs_gamedir() : NULL;
+    size_t len, i;
+    int allow_rel_prefix = 0;
+
+    if (!out)
+        return 0;
+    out[0] = 0;
+    if (!spec || !spec[0] || strcmp(spec, "0") == 0 || strcmp(spec, "1") == 0) {
+        if (gdir && gdir[0])
+            snprintf(out, 512, "%s/ragdoll_perf.csv", gdir);
+        else
+            snprintf(out, 512, "ragdoll_perf.csv");
+        return 1;
+    }
+
+    len = strlen(spec);
+    if (len < 5u || len >= 240u)
+        return 0;
+    if (spec[0] == '/' || spec[0] == '\\' || spec[0] == '.')
+        return 0;
+    if (spec[len - 1u] == '/' || spec[len - 1u] == '\\')
+        return 0;
+    if (strstr(spec, "..") != NULL)
+        return 0;
+    for (i = 0u; i < len; ++i) {
+        unsigned char c = (unsigned char)spec[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == '\\';
+        if (!ok)
+            return 0;
+        if ((c == '/' || c == '\\') && i + 1u < len && (spec[i + 1u] == '/' || spec[i + 1u] == '\\'))
+            return 0;
+    }
+    if (_stricmp(spec + len - 4u, ".csv") != 0)
+        return 0;
+    if (spec[len - 5u] == '/' || spec[len - 5u] == '\\')
+        return 0;
+
+    if (!strncmp(spec, "mission-out/", 12) || !strncmp(spec, "mission-out\\", 12) ||
+        !strncmp(spec, "build-opt/", 10) || !strncmp(spec, "build-opt\\", 10))
+        allow_rel_prefix = 1;
+
+    if (allow_rel_prefix) {
+        int n = snprintf(out, 512, "%s", spec);
+        return (n > 0 && n < 512) ? 1 : 0;
+    }
+    if (gdir && gdir[0]) {
+        int n = snprintf(out, 512, "%s/%s", gdir, spec);
+        return (n > 0 && n < 512) ? 1 : 0;
+    }
+    {
+        int n = snprintf(out, 512, "%s", spec);
+        return (n > 0 && n < 512) ? 1 : 0;
+    }
+}
+
+static int perf_log_flush(const char *explicit_path, int report)
+{
+    char path[512];
+    FILE *f = NULL;
+    uint32_t start, i, written = 0u;
+    const char *spec = (explicit_path && explicit_path[0]) ? explicit_path
+        : (perf_last_val[0] ? perf_last_val : (cl_ragdoll_perf_log ? HOST_CVAR_STR(cl_ragdoll_perf_log) : ""));
+    if (!perf_resolve_path(spec, path)) {
+        if (report)
+            HOST_PRINTF("cl_ragdoll_perf_log: rejected unsafe path (safe relative .csv only)\n");
+        return 0;
+    }
+    if (!perf_ring || perf_count == 0u) {
+        if (report)
+            HOST_PRINTF("cl_ragdoll_perf_log: no samples buffered\n");
+        return 0;
+    }
+    if (fopen_s(&f, path, "wb") != 0 || !f) {
+        if (report)
+            HOST_PRINTF("cl_ragdoll_perf_log: cannot write %s\n", path);
+        return 0;
+    }
+    fprintf(f, "tick,scene_time,sim_actors,frozen_actors,movers,step_us,substeps\n");
+    start = (perf_count < RD_PERF_LOG_CAP) ? 0u : perf_head;
+    for (i = 0u; i < perf_count; ++i) {
+        const rd_perf_sample_t *s = &perf_ring[(start + i) % RD_PERF_LOG_CAP];
+        fprintf(f, "%u,%.6f,%u,%u,%u,%.3f,%u\n",
+            s->tick, s->scene_time, s->sim_actors, s->frozen_actors,
+            s->movers, s->step_us, s->substeps);
+        ++written;
+    }
+    fclose(f);
+    perf_head = 0u;
+    perf_count = 0u;
+    if (report)
+        HOST_PRINTF("cl_ragdoll_perf_log: wrote %u samples to %s\n", written, path);
+    return (int)written;
+}
+
+static void perf_log_record(double stime, uint32_t sim, uint32_t frz, uint32_t mov,
+    double step_us, uint32_t substeps)
+{
+    rd_perf_sample_t *dst;
+    if (!perf_ring) {
+        perf_ring = (rd_perf_sample_t *)calloc(RD_PERF_LOG_CAP, sizeof *perf_ring);
+        if (!perf_ring)
+            return;
+        perf_head = 0u;
+        perf_count = 0u;
+        perf_seq = 0u;
+    }
+    dst = &perf_ring[perf_head];
+    dst->tick = ++perf_seq;
+    dst->scene_time = stime;
+    dst->sim_actors = sim;
+    dst->frozen_actors = frz;
+    dst->movers = mov;
+    dst->step_us = step_us;
+    dst->substeps = substeps;
+    perf_head = (perf_head + 1u) % RD_PERF_LOG_CAP;
+    if (perf_count < RD_PERF_LOG_CAP)
+        ++perf_count;
+}
+
+static void cmd_ragdoll_perf_dump(void)
+{
+    const char *arg = (g_host.cmd_argc && g_host.cmd_argv && g_host.cmd_argc() >= 2)
+        ? g_host.cmd_argv(1) : NULL;
+    perf_log_flush(arg, 1);
+}
+
 typedef struct {
     const char *name;
     const char *value;
@@ -59,50 +214,54 @@ typedef struct {
     void *cvar;
 } rd_tune_cvar;
 
+#define RD_MZ_RAILGUN 6
+#define RD_CAM_PROBE_MASK (MASK_SOLID | 0x10000)
+
 static rd_tune_cvar tune_vars[] = {
-    {"cl_ragdoll_animstrength", "2", 0, DBL_MAX},
-    {"cl_ragdoll_animtime", "1", DBL_MIN, DBL_MAX},
-    {"cl_ragdoll_tension", "0.5", 0, DBL_MAX},
-    {"cl_ragdoll_tension_torso", "0.5", 0, DBL_MAX},
-    {"cl_ragdoll_tension_neck", "1", 0, DBL_MAX},
-    {"cl_ragdoll_tension_larm", "1", 0, DBL_MAX},
-    {"cl_ragdoll_tension_rarm", "1", 0, DBL_MAX},
-    {"cl_ragdoll_tension_lleg", "1", 0, DBL_MAX},
-    {"cl_ragdoll_tension_rleg", "1", 0, DBL_MAX},
-    {"cl_ragdoll_damping", "0.2", 0, DBL_MAX},
-    {"cl_ragdoll_effort", "0.5", 0, DBL_MAX},
-    {"cl_ragdoll_gravity1", "0.5", -DBL_MAX, DBL_MAX},
-    {"cl_ragdoll_gravity1_time", "0.5", 0, DBL_MAX},
-    {"cl_ragdoll_gravity2", "1", -DBL_MAX, DBL_MAX},
-    {"cl_ragdoll_gravity2_time", "0.5", 0, DBL_MAX},
-    {"cl_ragdoll_impactscale", "1", 0, DBL_MAX},
-    {"cl_ragdoll_freezetime", "6", 0, DBL_MAX},
+    {"cl_ragdoll_animstrength", "2", 0, 100},
+    {"cl_ragdoll_animtime", "1", DBL_MIN, 60},
+    {"cl_ragdoll_tension", "0.5", 0, 100},
+    {"cl_ragdoll_tension_torso", "0.5", 0, 100},
+    {"cl_ragdoll_tension_neck", "1", 0, 100},
+    {"cl_ragdoll_tension_larm", "1", 0, 100},
+    {"cl_ragdoll_tension_rarm", "1", 0, 100},
+    {"cl_ragdoll_tension_lleg", "1", 0, 100},
+    {"cl_ragdoll_tension_rleg", "1", 0, 100},
+    {"cl_ragdoll_damping", "0.2", 0, 50},
+    {"cl_ragdoll_effort", "0.5", 0, 100},
+    {"cl_ragdoll_gravity1", "0.5", -10, 10},
+    {"cl_ragdoll_gravity1_time", "0.5", 0, 60},
+    {"cl_ragdoll_gravity2", "1", -10, 10},
+    {"cl_ragdoll_gravity2_time", "0.5", 0, 60},
+    {"cl_ragdoll_impactscale", "1", 0, 20},
+    {"cl_ragdoll_freezetime", "6", 0, 60},
     {"cl_ragdoll_animfade", "1", 0, 1},
     {"cl_ragdoll_animtracking", "1", 0, 1},
-    {"cl_ragdoll_waketime", "4", 0, DBL_MAX},
-    {"cl_ragdoll_wakeimpact", "4", 0, DBL_MAX}
+    {"cl_ragdoll_waketime", "4", 0, 60},
+    {"cl_ragdoll_wakeimpact", "4", 0, 1000}
 #define RD_ANIMATION_FADE(model,clip,first,last,seconds,fadetime,impulse) \
-    ,{"cl_ragdoll_fadestart_" model "_" clip, seconds, 0, DBL_MAX} \
-    ,{"cl_ragdoll_fadetime_" model "_" clip, fadetime, 0, DBL_MAX}
+    ,{"cl_ragdoll_fadestart_" model "_" clip, seconds, 0, 60} \
+    ,{"cl_ragdoll_fadetime_" model "_" clip, fadetime, 0, 60}
 #include "rd_animation_fades.h"
 #undef RD_ANIMATION_FADE
-    ,{"cl_ragdoll_kick_pistol", "20 5", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_silenced_pistol", "15 4", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_shotgun", "0.27 0.25", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_tommygun", "20 10", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_hmg", "1.5 0.3", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_grenade_launcher", "0.8 0.2", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_bazooka", "1 0.3", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_flamethrower", "0 1", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_blackjack", "20 1", 0, DBL_MAX}
-    ,{"cl_ragdoll_kick_crowbar", "15 1", 0, DBL_MAX}
+    ,{"cl_ragdoll_kick_pistol", "20 5", 0, 200}
+    ,{"cl_ragdoll_kick_silenced_pistol", "15 4", 0, 200}
+    ,{"cl_ragdoll_kick_shotgun", "0.27 0.25", 0, 200}
+    ,{"cl_ragdoll_kick_tommygun", "20 10", 0, 200}
+    ,{"cl_ragdoll_kick_hmg", "1.5 0.3", 0, 200}
+    ,{"cl_ragdoll_kick_grenade_launcher", "0.8 0.2", 0, 200}
+    ,{"cl_ragdoll_kick_bazooka", "1 0.3", 0, 200}
+    ,{"cl_ragdoll_kick_flamethrower", "0 1", 0, 200}
+    ,{"cl_ragdoll_kick_blackjack", "20 1", 0, 200}
+    ,{"cl_ragdoll_kick_crowbar", "15 1", 0, 200}
+    ,{"cl_ragdoll_kick_sniper", "1.8 0.25", 0, 200}
     ,{"cl_ragdoll_nogib", "1", 0, 1}
-    ,{"cl_ragdoll_gibradius_grenade_launcher", "85", 0, DBL_MAX}
-    ,{"cl_ragdoll_gibradius_bazooka", "80 30", 0, DBL_MAX}
+    ,{"cl_ragdoll_gibradius_grenade_launcher", "85", 0, 500}
+    ,{"cl_ragdoll_gibradius_bazooka", "80 30", 0, 500}
     ,{"cl_ragdoll_client_dismember", "1", 0, 1}
     ,{"cl_ragdoll_blast_z_to_xy", "0.55", 0, 1}
-    ,{"cl_ragdoll_bullet_impactscale", "1", 0, DBL_MAX}
-    ,{"cl_ragdoll_blast_impactscale", "1", 0, DBL_MAX}
+    ,{"cl_ragdoll_bullet_impactscale", "1", 0, 20}
+    ,{"cl_ragdoll_blast_impactscale", "1", 0, 20}
 };
 
 static const struct {
@@ -150,6 +309,7 @@ static uint64_t active_bsp_checksum;
 #define RD_SS_GAME 2
 static rd_mp_tracker mp_tracker;
 static int mp_tracker_ready;
+static int mp_was_wanted;
 static int config_initialized;
 static rd_runtime *config_runtime;
 static double next_debug_report;
@@ -437,8 +597,12 @@ static double tuning_value(unsigned int i)
 {
     rd_tune_cvar *t = &tune_vars[i];
     double v = t->cvar ? (double)HOST_CVAR_FLOAT(t->cvar) : atof(t->value);
-    if (!(v == v && v >= t->low && v <= t->high))
-        v = atof(t->value);
+    if (!isfinite(v))
+        return atof(t->value);
+    if (v < t->low)
+        return t->low;
+    if (v > t->high)
+        return t->high;
     return v;
 }
 
@@ -482,8 +646,8 @@ static int parse_kick_pair(const char *s, int signed_vertical, float out[2])
         if (*end)
             return 0;
     }
-    if (!(horizontal >= 0.0 && horizontal <= DBL_MAX &&
-          vertical >= (signed_vertical ? -DBL_MAX : 0.0) && vertical <= DBL_MAX))
+    if (!(horizontal >= 0.0 && horizontal <= 500.0 &&
+          vertical >= (signed_vertical ? -500.0 : 0.0) && vertical <= 500.0))
         return 0;
     if (!isfinite(horizontal) || !isfinite(vertical))
         return 0;
@@ -586,6 +750,12 @@ static void joy_resolve_weapon_kick(void *ctx, int weapon, int silenced, int te_
         base_kick = 2.0;
         is_melee = 1;
         wclass = RD_MP_WCLASS_MELEE;
+        break;
+    case RD_MZ_RAILGUN:
+        name = "sniper";
+        fallback = "1.8 0.25";
+        base_kick = 50.0;
+        wclass = RD_MP_WCLASS_SNIPER;
         break;
     case MZ_GRENADE:
         name = "grenade_launcher";
@@ -770,7 +940,7 @@ static void migrate_legacy_mp_impulses(void)
     unsigned int m, c, idx;
 
     if (!cl_ragdoll_mp_profile_ver)
-        cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "0", CVAR_ARCHIVE);
+        cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "0", 0);
     if (cl_ragdoll_mp_profile_ver && HOST_CVAR_FLOAT(cl_ragdoll_mp_profile_ver) >= 1.0f)
         return;
 
@@ -858,13 +1028,13 @@ static void configure_runtime(void)
     {
         void *bs = find_tune_cvar("cl_ragdoll_bullet_impactscale");
         double bv = bs ? (double)HOST_CVAR_FLOAT(bs) : 1.0;
-        double v = (isfinite(bv) && bv >= 0.0) ? bv : 1.0;
+        double v = isfinite(bv) ? (bv < 0.0 ? 0.0 : (bv > 20.0 ? 20.0 : bv)) : 1.0;
         rd_runtime_set_bullet_impactscale(runtime, v);
     }
     {
         void *xs = find_tune_cvar("cl_ragdoll_blast_impactscale");
         double xv = xs ? (double)HOST_CVAR_FLOAT(xs) : 1.0;
-        double v = (isfinite(xv) && xv >= 0.0) ? xv : 1.0;
+        double v = isfinite(xv) ? (xv < 0.0 ? 0.0 : (xv > 20.0 ? 20.0 : xv)) : 1.0;
         rd_runtime_set_blast_impactscale(runtime, v);
     }
     t.freeze_time = tuning_value(16);
@@ -890,12 +1060,24 @@ static void configure_runtime(void)
     }
 
     if (cl_ragdoll_impulse && parse_pair(HOST_CVAR_STR(cl_ragdoll_impulse), imp) && imp[0] >= 0.0) {
-        if (cl_ragdoll_maximpulse && HOST_CVAR_FLOAT(cl_ragdoll_maximpulse) >= 0.0f)
-            maximp = (double)HOST_CVAR_FLOAT(cl_ragdoll_maximpulse);
+        if (imp[0] > 100.0)
+            imp[0] = 100.0;
+        if (imp[1] < -100.0)
+            imp[1] = -100.0;
+        if (imp[1] > 100.0)
+            imp[1] = 100.0;
+        if (cl_ragdoll_maximpulse) {
+            double mv = (double)HOST_CVAR_FLOAT(cl_ragdoll_maximpulse);
+            if (isfinite(mv) && mv >= 0.0)
+                maximp = (mv > 50000.0) ? 50000.0 : mv;
+        }
         rd_runtime_set_impulse_vector(runtime, imp[0], imp[1], maximp);
     }
-    if (cl_ragdoll_rollingfriction && HOST_CVAR_FLOAT(cl_ragdoll_rollingfriction) >= 0.0f)
-        roll = (double)HOST_CVAR_FLOAT(cl_ragdoll_rollingfriction);
+    if (cl_ragdoll_rollingfriction) {
+        double rv = (double)HOST_CVAR_FLOAT(cl_ragdoll_rollingfriction);
+        if (isfinite(rv) && rv >= 0.0)
+            roll = (rv > 1.0) ? 1.0 : rv;
+    }
     rd_runtime_set_rolling_friction(runtime, roll);
 
     for (i = 0; i < RD_FADE_PROFILES; ++i) {
@@ -1133,6 +1315,57 @@ static void sync_inline_models(void)
     }
 }
 
+static void clear_corpses_only(int reset_tracker)
+{
+    memset(synth_corpses, 0, sizeof synth_corpses);
+    memset(pending_gibs, 0, sizeof pending_gibs);
+    pending_gib_count = 0;
+    memset(gibbed_corpse_marks, 0, sizeof gibbed_corpse_marks);
+    memset(slot_lighting, 0, sizeof slot_lighting);
+    if (reset_tracker && mp_tracker_ready) {
+        if (++epoch == 0u)
+            epoch = 1u;
+        rd_mp_tracker_reset(&mp_tracker, epoch);
+    }
+    clear_inline_movers_only();
+    if (runtime)
+        rd_runtime_clear_actors(runtime, scene_time);
+    if (renderer && renderer->Clear)
+        renderer->Clear();
+}
+
+static void joy_round_reset_cb(void *ctx)
+{
+    (void)ctx;
+    if (!sp_game_active)
+        clear_corpses_only(0);
+}
+
+static int has_live_mp_corpses(void)
+{
+    uint32_t i, actors = 0;
+    for (i = 0; i < RD_SYNTH_CORPSE_CAP; ++i) {
+        if (synth_corpses[i].active)
+            return 1;
+    }
+    if (mp_tracker_ready) {
+        for (i = 0; i < RD_MP_DETACHED_CAP; ++i) {
+            if (mp_tracker.detached[i].active)
+                return 1;
+        }
+        for (i = 0; i < mp_tracker.slot_capacity; ++i) {
+            if (mp_tracker.slots[i].active && mp_tracker.slots[i].has_actor)
+                return 1;
+        }
+    }
+    if (runtime && !sp_game_active) {
+        rd_runtime_stats(runtime, NULL, &actors, NULL);
+        if (actors > 0u)
+            return 1;
+    }
+    return 0;
+}
+
 static void reset_client_runtime(int reset_tracker, int clear_world)
 {
     memset(synth_corpses, 0, sizeof synth_corpses);
@@ -1140,8 +1373,12 @@ static void reset_client_runtime(int reset_tracker, int clear_world)
     pending_gib_count = 0;
     memset(gibbed_corpse_marks, 0, sizeof gibbed_corpse_marks);
     memset(slot_lighting, 0, sizeof slot_lighting);
-    if (reset_tracker && mp_tracker_ready)
-        rd_mp_tracker_reset(&mp_tracker, ++epoch);
+    if (reset_tracker && mp_tracker_ready) {
+        if (++epoch == 0u)
+            epoch = 1u;
+        rd_mp_tracker_reset(&mp_tracker, epoch);
+    }
+    mp_was_wanted = 0;
 
     if (!clear_world && runtime && !runtime_failed && world_shapes) {
         void *sv_grav = g_host.cvar_get ? g_host.cvar_get("sv_gravity", "800", 0) : NULL;
@@ -1158,7 +1395,6 @@ static void reset_client_runtime(int reset_tracker, int clear_world)
             renderer->Clear();
         return;
     }
-
     clear_inline_movers();
     if (runtime) {
         rd_runtime_destroy(runtime);
@@ -1181,6 +1417,8 @@ static void reset_client_runtime(int reset_tracker, int clear_world)
 
 static void destroy_runtime(void)
 {
+    if (perf_count > 0u)
+        perf_log_flush(NULL, 0);
     if (game)
         game->BindServices(NULL);
     sp_clear_all();
@@ -1197,6 +1435,20 @@ static int register_bank(rd_runtime *r, const rd_model_variant *bank, uint32_t n
             return 0;
     }
     return 1;
+}
+
+static int bridge_water_query(void *ctx, const double point_m[3])
+{
+    float p[3];
+    int contents;
+    (void)ctx;
+    if (!g_host.cm_point_contents)
+        return 0;
+    p[0] = (float)(point_m[0] / rd_thug_runtime_asset.metres_per_unit);
+    p[1] = (float)(point_m[1] / rd_thug_runtime_asset.metres_per_unit);
+    p[2] = (float)(point_m[2] / rd_thug_runtime_asset.metres_per_unit);
+    contents = g_host.cm_point_contents(p, 0);
+    return (contents & MASK_WATER) != 0;
 }
 
 static int ensure_runtime(void)
@@ -1221,7 +1473,7 @@ static int ensure_runtime(void)
     config.contact_cfm = 1e-7;
     config.contact_erp = 0.2;
     config.substeps = 2;
-    config.iterations = 40;
+    config.iterations = 28;
 
     clip_mode = clips_wanted();
     plane_budget = planes_wanted();
@@ -1237,6 +1489,7 @@ static int ensure_runtime(void)
         runtime_failed = 1;
         return 0;
     }
+    rd_runtime_set_water_query(runtime, bridge_water_query, NULL);
 
     {
         uint32_t n = 0;
@@ -1378,6 +1631,37 @@ static int ensure_runtime(void)
             destroy_runtime();
             runtime_failed = 1;
             return 0;
+        }
+        /* Adapt loose custom/recompiled players/male_vip/{head,legs,body}.mdx when vertex counts match. */
+        if (g_host.fs_load_file && g_host.fs_free_file) {
+            void *vraw[3] = {NULL, NULL, NULL};
+            uint32_t vbytes[3] = {0u, 0u, 0u};
+            int vok = 1;
+            unsigned int pi;
+            for (pi = 0; pi < 3u; ++pi) {
+                uint32_t slot = vip_asset->parts[pi].slot;
+                int flen;
+                if (slot >= 3u || !vip_asset->parts[pi].name) {
+                    vok = 0;
+                    break;
+                }
+                flen = g_host.fs_load_file(vip_asset->parts[pi].name, &vraw[slot]);
+                if (flen <= 0 || !vraw[slot]) {
+                    vok = 0;
+                    break;
+                }
+                vbytes[slot] = (uint32_t)flen;
+            }
+            if (vok) {
+                const void *craw[3] = {vraw[0], vraw[1], vraw[2]};
+                int adapted = rd_runtime_adapt_variant_mdx(runtime, vip_rig, vip_asset, NULL, craw, vbytes);
+                if (debug_enabled() && adapted > 1)
+                    HOST_PRINTF("cl_ragdoll: adapted custom Crash VIP model (%s)\n", vip_asset->parts[0].name);
+            }
+            for (pi = 0; pi < 3u; ++pi) {
+                if (vraw[pi])
+                    g_host.fs_free_file(vraw[pi]);
+            }
         }
         if (debug_enabled())
             HOST_PRINTF("cl_ragdoll: registered Crash VIP rig (%s)\n",
@@ -1569,6 +1853,11 @@ static int joy_mesh_cb(const rd_scene_binding *binding, const void *entity, cons
                 mdx, mdx_bytes, vertices, points, normals)) {
             if (!sp_hit) {
                 rd_runtime_release_horizontal(runtime, &event.key);
+                if (event.impact_radial ||
+                    event.velocity[2] > 140.0f ||
+                    (event.impact_valid && event.impact_delta_valid && event.impact_delta[2] > 140.0f)) {
+                    rd_runtime_release_vertical(runtime, &event.key);
+                }
             } else {
                 const rd_runtime_asset *asset = rd_runtime_find_model_tuple(runtime, &binding->key, event.rig, names);
                 const rd_runtime_clip *clip = asset ? rd_runtime_asset_clip(asset, event.clip) : NULL;
@@ -1663,8 +1952,23 @@ static int clear_light_probe(const rd_entity_key *key, float out[3])
         startsolid = g_host.cm_box_trace(torso, out, point, point, 0, CONTENTS_SOLID, &frac, endpos);
     if (startsolid || (g_host.cm_point_contents(endpos, 0) & CONTENTS_SOLID))
         memcpy(out, torso, sizeof torso);
-    else
+    else {
+        if (frac < 0.999f) {
+            float dx = torso[0] - endpos[0];
+            float dy = torso[1] - endpos[1];
+            float dz = torso[2] - endpos[2];
+            float len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (len > 2.5f) {
+                float pull = 2.0f / len;
+                endpos[0] += dx * pull;
+                endpos[1] += dy * pull;
+                endpos[2] += dz * pull;
+            } else {
+                memcpy(endpos, torso, sizeof torso);
+            }
+        }
         memcpy(out, endpos, sizeof torso);
+    }
     return 1;
 }
 
@@ -1675,7 +1979,8 @@ static int joy_light_origin_cb(const rd_scene_binding *binding, const void *enti
     if (!runtime || runtime_failed || !binding || !origin)
         return RD_LIGHT_ORIGIN_NONE;
     result = rd_runtime_lighting_origin(runtime, &binding->key, origin);
-    if (result == RD_LIGHT_ORIGIN_MOVED && !clear_light_probe(&binding->key, origin))
+    if ((result == RD_LIGHT_ORIGIN_MOVED || result == RD_LIGHT_ORIGIN_STOCK) &&
+        !clear_light_probe(&binding->key, origin))
         result = RD_LIGHT_ORIGIN_NONE;
     return result;
 }
@@ -1752,7 +2057,7 @@ static void cmd_ragdoll_tuning(void)
     HOST_PRINTF("Impactscale multiplies cl_ragdoll_impulse and cl_ragdoll_maximpulse together.\n");
     for (i = 0; i < RD_FADE_PROFILES; ++i) {
         void *v = impulse_profile_cvars[i] ? impulse_profile_cvars[i]
-            : g_host.cvar_get(impulse_profiles[i].name, impulse_profiles[i].default_value, CVAR_ARCHIVE);
+            : g_host.cvar_get(impulse_profiles[i].name, impulse_profiles[i].default_value, 0);
         const char *vs = (v && HOST_CVAR_STR(v)[0]) ? HOST_CVAR_STR(v) : impulse_profiles[i].default_value;
         HOST_PRINTF("%s = %s (default %s; inherit global impulse, or away and signed vertical components)\n",
             impulse_profiles[i].name, vs, impulse_profiles[i].default_value);
@@ -1826,7 +2131,9 @@ static void cmd_ragdoll_save_tuning(void)
     if (!preset_path(path))
         return;
     for (i = 0; i < RD_PRESET_VALUES; ++i) {
-        void *v = g_host.cvar_get(preset_item_name(i), preset_item_default(i), CVAR_ARCHIVE);
+        const char *iname = preset_item_name(i);
+        void *v = g_host.cvar_get(iname, preset_item_default(i),
+            !strcmp(iname, "cl_ragdoll") ? CVAR_ARCHIVE : 0);
         const char *s = v ? HOST_CVAR_STR(v) : NULL;
         if (!v || !s || strlen(s) >= sizeof values[i]) {
             HOST_PRINTF("Preset not saved: setting text is too long or unavailable.\n");
@@ -1934,18 +2241,27 @@ static void cmd_ragdoll_restore_tuning(void)
     HOST_PRINTF("Restored ragdoll tuning: %s\n", path);
 }
 
-static void cmd_ragdoll_reset(void)
+static void reset_tuning_cvars_to_defaults(void)
 {
     unsigned int i;
-    for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i)
-        g_host.cvar_set(tune_vars[i].name, tune_vars[i].value);
+    g_host.cvar_set("cl_ragdoll_clipbrushes", "0");
+    g_host.cvar_set("cl_ragdoll_brushplanes", "32");
+    g_host.cvar_set("cl_ragdoll_brusherror", "1");
     g_host.cvar_set("cl_ragdoll_impulse", "0 0");
     g_host.cvar_set("cl_ragdoll_maximpulse", "10000");
     g_host.cvar_set("cl_ragdoll_rollingfriction", "0.002");
+    for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i)
+        g_host.cvar_set(tune_vars[i].name, tune_vars[i].value);
     for (i = 0; i < RD_FADE_PROFILES; ++i)
         g_host.cvar_set(impulse_profiles[i].name, impulse_profiles[i].default_value);
     g_host.cvar_set("cl_ragdoll_mp_profile_ver", "1");
-    HOST_CVAR_CLRMOD(cl_ragdoll_mp_profile_ver);
+    if (cl_ragdoll_mp_profile_ver)
+        HOST_CVAR_CLRMOD(cl_ragdoll_mp_profile_ver);
+}
+
+static void cmd_ragdoll_reset(void)
+{
+    reset_tuning_cvars_to_defaults();
     config_runtime = NULL;
     if (runtime)
         configure_runtime();
@@ -1961,24 +2277,31 @@ void rd_joy_init(void)
 {
     unsigned int i;
 
+    /* Only the master on/off switch persists in kpx_config.cfg; all tuning cvars
+     * stay session-only and revert to approved built-in defaults on every startup
+     * so stale config values or ad-hoc console tweaks never persist across launches. */
     cl_ragdoll = g_host.cvar_get("cl_ragdoll", "1", CVAR_ARCHIVE);
     cl_ragdoll_debug = g_host.cvar_get("cl_ragdoll_debug", "0", 0);
-    cl_ragdoll_clipbrushes = g_host.cvar_get("cl_ragdoll_clipbrushes", "0", CVAR_ARCHIVE);
-    cl_ragdoll_brushplanes = g_host.cvar_get("cl_ragdoll_brushplanes", "32", CVAR_ARCHIVE);
-    cl_ragdoll_brusherror = g_host.cvar_get("cl_ragdoll_brusherror", "1", CVAR_ARCHIVE);
-    cl_ragdoll_impulse = g_host.cvar_get("cl_ragdoll_impulse", "0 0", CVAR_ARCHIVE);
-    cl_ragdoll_maximpulse = g_host.cvar_get("cl_ragdoll_maximpulse", "10000", CVAR_ARCHIVE);
-    cl_ragdoll_rollingfriction = g_host.cvar_get("cl_ragdoll_rollingfriction", "0.002", CVAR_ARCHIVE);
-    cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "0", CVAR_ARCHIVE);
+    cl_ragdoll_perf_log = g_host.cvar_get("cl_ragdoll_perf_log", "0", 0);
+    cl_ragdoll_clipbrushes = g_host.cvar_get("cl_ragdoll_clipbrushes", "0", 0);
+    cl_ragdoll_brushplanes = g_host.cvar_get("cl_ragdoll_brushplanes", "32", 0);
+    cl_ragdoll_brusherror = g_host.cvar_get("cl_ragdoll_brusherror", "1", 0);
+    cl_ragdoll_impulse = g_host.cvar_get("cl_ragdoll_impulse", "0 0", 0);
+    cl_ragdoll_maximpulse = g_host.cvar_get("cl_ragdoll_maximpulse", "10000", 0);
+    cl_ragdoll_rollingfriction = g_host.cvar_get("cl_ragdoll_rollingfriction", "0.002", 0);
+    cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "1", 0);
     cl_ragdoll_worldcache = g_host.cvar_get("cl_ragdoll_worldcache", "1", 0);
 
     for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i)
-        tune_vars[i].cvar = g_host.cvar_get(tune_vars[i].name, tune_vars[i].value, CVAR_ARCHIVE);
+        tune_vars[i].cvar = g_host.cvar_get(tune_vars[i].name, tune_vars[i].value, 0);
     for (i = 0; i < RD_FADE_PROFILES; ++i)
-        impulse_profile_cvars[i] = g_host.cvar_get(impulse_profiles[i].name, impulse_profiles[i].default_value, CVAR_ARCHIVE);
+        impulse_profile_cvars[i] = g_host.cvar_get(impulse_profiles[i].name, impulse_profiles[i].default_value, 0);
+
+    reset_tuning_cvars_to_defaults();
 
     g_host.cmd_add("ragdoll_status", cmd_ragdoll_status);
     g_host.cmd_add("ragdoll_reset", cmd_ragdoll_reset);
+    g_host.cmd_add("ragdoll_perf_dump", cmd_ragdoll_perf_dump);
     g_host.cmd_add("cl_ragdoll_tuning", cmd_ragdoll_tuning);
     g_host.cmd_add("cl_ragdoll_reset_tuning", cmd_ragdoll_reset);
     g_host.cmd_add("cl_ragdoll_save_tuning", cmd_ragdoll_save_tuning);
@@ -1993,12 +2316,20 @@ void rd_joy_init(void)
     rd_mp_tracker_set_gib_fn(&mp_tracker, joy_gib_cb, NULL);
     rd_mp_tracker_set_blast_radii_fn(&mp_tracker, joy_blast_radii_cb, NULL);
     rd_mp_tracker_set_retire_callback(&mp_tracker, joy_retire_corpse_cb, NULL);
+    rd_mp_tracker_set_round_reset_fn(&mp_tracker, joy_round_reset_cb, NULL);
     rd_mp_tracker_set_client_dismember(&mp_tracker, 1);
 }
 
 void rd_joy_shutdown(void)
 {
     destroy_runtime();
+    free(perf_ring);
+    perf_ring = NULL;
+    perf_head = 0u;
+    perf_count = 0u;
+    perf_seq = 0u;
+    perf_was_enabled = 0;
+    perf_last_val[0] = 0;
     if (mp_tracker_ready) {
         rd_mp_tracker_destroy(&mp_tracker);
         mp_tracker_ready = 0;
@@ -2085,11 +2416,141 @@ static int rgt_cvar_allowed(const char *name)
     return 0;
 }
 
+static int rgt_clamp_cvar_value(const char *name, const char *val, char *out, size_t out_size)
+{
+    unsigned int i;
+    double a = 0.0, b = 0.0;
+    char extra = 0;
+    int n;
+
+    if (!name || !name[0] || !val || !val[0] || !out || out_size < 16u)
+        return 0;
+
+    for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i) {
+        if (!strcmp(tune_vars[i].name, name)) {
+            if (!strncmp(name, "cl_ragdoll_kick_", 16)) {
+                n = sscanf(val, " %lf %lf %c", &a, &b, &extra);
+                if (n < 1 || n > 2 || !isfinite(a) || (n == 2 && !isfinite(b)))
+                    return 0;
+                if (a < 0.0) a = 0.0;
+                if (a > 200.0) a = 200.0;
+                if (n == 2) {
+                    if (b < -200.0) b = -200.0;
+                    if (b > 200.0) b = 200.0;
+                    snprintf(out, out_size, "%.6g %.6g", a, b);
+                } else {
+                    snprintf(out, out_size, "%.6g", a);
+                }
+                return 1;
+            }
+            if (!strncmp(name, "cl_ragdoll_gibradius_", 21)) {
+                n = sscanf(val, " %lf %lf %c", &a, &b, &extra);
+                if (n < 1 || n > 2 || !isfinite(a) || (n == 2 && !isfinite(b)))
+                    return 0;
+                if (a < 0.0) a = 0.0;
+                if (a > 500.0) a = 500.0;
+                if (n == 2) {
+                    if (b < 0.0) b = 0.0;
+                    if (b > 500.0) b = 500.0;
+                    snprintf(out, out_size, "%.6g %.6g", a, b);
+                } else {
+                    snprintf(out, out_size, "%.6g", a);
+                }
+                return 1;
+            }
+            n = sscanf(val, " %lf %c", &a, &extra);
+            if (n != 1 || !isfinite(a))
+                return 0;
+            if (a < tune_vars[i].low) a = tune_vars[i].low;
+            if (a > tune_vars[i].high) a = tune_vars[i].high;
+            snprintf(out, out_size, "%.6g", a);
+            return 1;
+        }
+    }
+    for (i = 0; i < RD_FADE_PROFILES; ++i) {
+        if (!strcmp(impulse_profiles[i].name, name)) {
+            if (!_stricmp(val, "inherit")) {
+                snprintf(out, out_size, "inherit");
+                return 1;
+            }
+            n = sscanf(val, " %lf %lf %c", &a, &b, &extra);
+            if (n < 1 || n > 2 || !isfinite(a) || (n == 2 && !isfinite(b)))
+                return 0;
+            if (a < 0.0) a = 0.0;
+            if (a > 100.0) a = 100.0;
+            if (n == 2) {
+                if (b < -100.0) b = -100.0;
+                if (b > 100.0) b = 100.0;
+                snprintf(out, out_size, "%.6g %.6g", a, b);
+            } else {
+                snprintf(out, out_size, "%.6g", a);
+            }
+            return 1;
+        }
+    }
+    if (!strcmp(name, "cl_ragdoll_impulse")) {
+        n = sscanf(val, " %lf %lf %c", &a, &b, &extra);
+        if (n < 1 || n > 2 || !isfinite(a) || (n == 2 && !isfinite(b)))
+            return 0;
+        if (a < 0.0) a = 0.0;
+        if (a > 100.0) a = 100.0;
+        if (n == 2) {
+            if (b < -100.0) b = -100.0;
+            if (b > 100.0) b = 100.0;
+            snprintf(out, out_size, "%.6g %.6g", a, b);
+        } else {
+            snprintf(out, out_size, "%.6g 0", a);
+        }
+        return 1;
+    }
+    if (!strcmp(name, "cl_ragdoll_maximpulse")) {
+        n = sscanf(val, " %lf %c", &a, &extra);
+        if (n != 1 || !isfinite(a))
+            return 0;
+        if (a < 0.0) a = 0.0;
+        if (a > 50000.0) a = 50000.0;
+        snprintf(out, out_size, "%.6g", a);
+        return 1;
+    }
+    if (!strcmp(name, "cl_ragdoll_rollingfriction")) {
+        n = sscanf(val, " %lf %c", &a, &extra);
+        if (n != 1 || !isfinite(a))
+            return 0;
+        if (a < 0.0) a = 0.0;
+        if (a > 1.0) a = 1.0;
+        snprintf(out, out_size, "%.6g", a);
+        return 1;
+    }
+    return 0;
+}
+
+static void save_local_rgt_cvars_once(void)
+{
+    unsigned int i;
+    if (server_rgt_active)
+        return;
+    for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i) {
+        const char *s = (tune_vars[i].cvar && HOST_CVAR_STR(tune_vars[i].cvar)[0])
+            ? HOST_CVAR_STR(tune_vars[i].cvar) : tune_vars[i].value;
+        strncpy(saved_tune_vals[i], s ? s : "", sizeof(saved_tune_vals[0]) - 1);
+        saved_tune_vals[i][sizeof(saved_tune_vals[0]) - 1] = 0;
+    }
+    for (i = 0; i < RD_FADE_PROFILES; ++i) {
+        const char *s = (impulse_profile_cvars[i] && HOST_CVAR_STR(impulse_profile_cvars[i])[0])
+            ? HOST_CVAR_STR(impulse_profile_cvars[i]) : impulse_profiles[i].default_value;
+        strncpy(saved_impulse_vals[i], s ? s : "", sizeof(saved_impulse_vals[0]) - 1);
+        saved_impulse_vals[i][sizeof(saved_impulse_vals[0]) - 1] = 0;
+    }
+    strncpy(saved_extra_vals[0], (cl_ragdoll_impulse && HOST_CVAR_STR(cl_ragdoll_impulse)[0]) ? HOST_CVAR_STR(cl_ragdoll_impulse) : "0 0", 63);
+    strncpy(saved_extra_vals[1], (cl_ragdoll_maximpulse && HOST_CVAR_STR(cl_ragdoll_maximpulse)[0]) ? HOST_CVAR_STR(cl_ragdoll_maximpulse) : "10000", 63);
+    strncpy(saved_extra_vals[2], (cl_ragdoll_rollingfriction && HOST_CVAR_STR(cl_ragdoll_rollingfriction)[0]) ? HOST_CVAR_STR(cl_ragdoll_rollingfriction) : "0.002", 63);
+    server_rgt_active = 1;
+}
+
 void rd_joy_apply_server_rgt(const char *vfs_path)
 {
     unsigned char *buf = NULL;
     int len;
-    unsigned int i;
     char *p, *end;
     int applied = 0;
 
@@ -2099,23 +2560,10 @@ void rd_joy_apply_server_rgt(const char *vfs_path)
     if (len <= 0 || !buf)
         return;
 
-    if (!server_rgt_active) {
-        for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i) {
-            const char *s = (tune_vars[i].cvar && HOST_CVAR_STR(tune_vars[i].cvar)[0])
-                ? HOST_CVAR_STR(tune_vars[i].cvar) : tune_vars[i].value;
-            strncpy(saved_tune_vals[i], s ? s : "", sizeof(saved_tune_vals[0]) - 1);
-            saved_tune_vals[i][sizeof(saved_tune_vals[0]) - 1] = 0;
-        }
-        for (i = 0; i < RD_FADE_PROFILES; ++i) {
-            const char *s = (impulse_profile_cvars[i] && HOST_CVAR_STR(impulse_profile_cvars[i])[0])
-                ? HOST_CVAR_STR(impulse_profile_cvars[i]) : impulse_profiles[i].default_value;
-            strncpy(saved_impulse_vals[i], s ? s : "", sizeof(saved_impulse_vals[0]) - 1);
-            saved_impulse_vals[i][sizeof(saved_impulse_vals[0]) - 1] = 0;
-        }
-        strncpy(saved_extra_vals[0], (cl_ragdoll_impulse && HOST_CVAR_STR(cl_ragdoll_impulse)[0]) ? HOST_CVAR_STR(cl_ragdoll_impulse) : "0 0", 63);
-        strncpy(saved_extra_vals[1], (cl_ragdoll_maximpulse && HOST_CVAR_STR(cl_ragdoll_maximpulse)[0]) ? HOST_CVAR_STR(cl_ragdoll_maximpulse) : "10000", 63);
-        strncpy(saved_extra_vals[2], (cl_ragdoll_rollingfriction && HOST_CVAR_STR(cl_ragdoll_rollingfriction)[0]) ? HOST_CVAR_STR(cl_ragdoll_rollingfriction) : "0.002", 63);
-        server_rgt_active = 1;
+    /* Validate header before saving/mutating local cvar state. */
+    if (len < 23 || memcmp(buf, "Kingpin ragdoll tuning ", 23) != 0) {
+        g_host.fs_free_file(buf);
+        return;
     }
 
     {
@@ -2130,10 +2578,6 @@ void rd_joy_apply_server_rgt(const char *vfs_path)
 
         p = text;
         end = text + len;
-        if (strncmp(p, "Kingpin ragdoll tuning ", 23) != 0) {
-            free(text);
-            return;
-        }
         while (p < end && *p != '\n')
             p++;
         if (p < end && *p == '\n')
@@ -2143,6 +2587,7 @@ void rd_joy_apply_server_rgt(const char *vfs_path)
             char *line_end = p;
             char *tab;
             char val[64];
+            char clamped[64];
 
             while (line_end < end && *line_end != '\n' && *line_end != '\r')
                 line_end++;
@@ -2155,8 +2600,10 @@ void rd_joy_apply_server_rgt(const char *vfs_path)
             tab = strchr(p, '\t');
             if (tab) {
                 *tab++ = 0;
-                if (rgt_cvar_allowed(p) && rgt_decode_value(tab, val, sizeof(val))) {
-                    g_host.cvar_set(p, val);
+                if (rgt_cvar_allowed(p) && rgt_decode_value(tab, val, sizeof(val)) &&
+                    rgt_clamp_cvar_value(p, val, clamped, sizeof(clamped))) {
+                    save_local_rgt_cvars_once();
+                    g_host.cvar_set(p, clamped);
                     applied++;
                 }
             }
@@ -2165,11 +2612,12 @@ void rd_joy_apply_server_rgt(const char *vfs_path)
         free(text);
     }
 
-    config_runtime = NULL;
-    if (applied > 0 && runtime)
-        configure_runtime();
-    if (applied > 0)
+    if (applied > 0) {
+        config_runtime = NULL;
+        if (runtime)
+            configure_runtime();
         HOST_PRINTF("cl_ragdoll: applied %d server tuning values from %s\n", applied, vfs_path);
+    }
 }
 
 void rd_joy_attach_renderer(void *reflib_hinstance)
@@ -2190,6 +2638,8 @@ void rd_joy_detach_renderer(void)
 {
     if (renderer && renderer->Clear)
         renderer->Clear();
+    if (runtime)
+        rd_runtime_detach_models(runtime);
     renderer = NULL;
 }
 
@@ -2265,6 +2715,10 @@ void rd_joy_server_frame_begin(int server_frame)
     int want_sp = sp_game_wanted();
     if (want_sp != sp_game_active) {
         sp_clear_all();
+        if (runtime)
+            rd_runtime_clear_actors(runtime, scene_time);
+        if (++epoch == 0u)
+            epoch = 1u;
         if (want_sp && ensure_runtime() &&
             game->Reset(epoch, RD_SESSION_LOCAL_SINGLE_PLAYER, tick) &&
             game->BindServices(&sp_game_services.base)) {
@@ -2370,6 +2824,8 @@ void rd_joy_client_map(const char *mapname)
 
     if (!mapname || !mapname[0])
         return;
+    /* Same-map restart / C.R.A.S.H. round reset: verify BSP fingerprint +
+     * geometry settings, keeping static ODE world & assets intact (< 1 ms). */
     cur_csum = compute_bsp_checksum();
     clear_world = !same_cached_world(mapname, cur_csum);
     reset_client_runtime(!sp_game_active, clear_world);
@@ -2383,6 +2839,12 @@ void rd_joy_client_map(const char *mapname)
         if (ensure_runtime())
             active_bsp_checksum = cur_csum ? cur_csum : compute_bsp_checksum();
     }
+}
+
+void rd_joy_clear_corpses(void)
+{
+    if (!sp_game_active)
+        clear_corpses_only(1);
 }
 
 void rd_joy_set_clientinfo_models(int client_idx, const char *dir, const char *head_override)
@@ -2416,14 +2878,29 @@ void rd_joy_begin_snapshot(uint32_t server_frame, double cl_time_sec)
 {
     if (!mp_tracker_ready)
         return;
+    if (!wanted()) {
+        if (!sp_game_active && (mp_was_wanted || has_live_mp_corpses())) {
+            clear_corpses_only(1);
+            mp_was_wanted = 0;
+        }
+        return;
+    }
+    mp_was_wanted = 1;
+    if (!sp_game_active && g_host.client_sv_fps)
+        rd_mp_tracker_set_sv_fps(&mp_tracker, g_host.client_sv_fps());
     if ((!runtime || scene_serial == 0u) && cl_time_sec >= 0.0) {
         scene_time = cl_time_sec;
         if (runtime)
             rd_runtime_rebase_empty(runtime, scene_time);
     }
-    if (wanted() && runtime && !sp_game_active && mp_tracker.pending_impact_count > 0u)
-        rd_mp_flush_impacts(&mp_tracker, runtime, cl_time_sec);
+    if (runtime && !sp_game_active) {
+        rd_runtime_set_tick_seconds(runtime, rd_mp_tick_interval(&mp_tracker));
+        if (mp_tracker.pending_impact_count > 0u)
+            rd_mp_flush_impacts(&mp_tracker, runtime, cl_time_sec);
+    }
     rd_mp_begin_snapshot(&mp_tracker, server_frame, cl_time_sec);
+    if (runtime && !sp_game_active)
+        rd_runtime_set_tick_seconds(runtime, rd_mp_tick_interval(&mp_tracker));
 }
 
 void rd_joy_observe_alive_info(uint32_t entnum, int skinnum, const float origin[3], const float angles[3], float scale)
@@ -3001,7 +3478,16 @@ void rd_joy_end_snapshot(void)
 {
     if (!mp_tracker_ready)
         return;
+    if (!wanted()) {
+        if (!sp_game_active && (mp_was_wanted || has_live_mp_corpses())) {
+            clear_corpses_only(1);
+            mp_was_wanted = 0;
+        }
+        return;
+    }
     rd_mp_end_snapshot(&mp_tracker, runtime, g_host.client_time_sec());
+    if (runtime && !sp_game_active)
+        rd_runtime_set_tick_seconds(runtime, rd_mp_tick_interval(&mp_tracker));
 }
 
 void rd_joy_scene_sort(void *entities, size_t count, size_t stride,
@@ -3024,6 +3510,10 @@ void rd_joy_before_render(double cl_time_sec, const void *entities, int count)
     if (!renderer || !renderer->BindFrame || !renderer->Clear)
         return;
     if (!wanted() || count <= 0 || !entities) {
+        if (!wanted() && !sp_game_active && (mp_was_wanted || has_live_mp_corpses())) {
+            clear_corpses_only(1);
+            mp_was_wanted = 0;
+        }
         renderer->Clear();
         return;
     }
@@ -3080,7 +3570,43 @@ void rd_joy_before_render(double cl_time_sec, const void *entities, int count)
 
     sync_inline_models();
 
-    advanced = rd_runtime_frame(runtime, scene_time, scene_serial);
+    {
+        const char *perf_str = cl_ragdoll_perf_log ? HOST_CVAR_STR(cl_ragdoll_perf_log) : "";
+        char perf_chk[512];
+        int perf_on = perf_val_enabled(perf_str) && perf_resolve_path(perf_str, perf_chk);
+        if (perf_was_enabled && (!perf_on || strcmp(perf_last_val, perf_str) != 0)) {
+            if (perf_count > 0u)
+                perf_log_flush(perf_last_val, 0);
+        }
+        if (perf_on) {
+            LARGE_INTEGER q0, q1;
+            if (perf_qpc_freq.QuadPart <= 0)
+                QueryPerformanceFrequency(&perf_qpc_freq);
+            if (!perf_was_enabled || strcmp(perf_last_val, perf_str) != 0)
+                snprintf(perf_last_val, sizeof perf_last_val, "%s", perf_str);
+            perf_was_enabled = 1;
+            QueryPerformanceCounter(&q0);
+            advanced = rd_runtime_frame(runtime, scene_time, scene_serial);
+            QueryPerformanceCounter(&q1);
+            if (advanced && perf_qpc_freq.QuadPart > 0) {
+                unsigned int fsteps = 0u, fsub = 0u;
+                int fskip = 0;
+                rd_runtime_last_step_info(runtime, &fsteps, &fsub, &fskip);
+                if (fsteps > 0u || fskip) {
+                    uint32_t sim = 0u, frz = 0u;
+                    double frame_us = (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)perf_qpc_freq.QuadPart;
+                    double step_us = (fsteps > 0u) ? (frame_us / (double)fsteps) : frame_us;
+                    uint32_t substeps = (fsteps > 0u) ? (uint32_t)((fsub + fsteps / 2u) / fsteps) : 0u;
+                    rd_runtime_population(runtime, &sim, &frz);
+                    perf_log_record(scene_time, sim, frz, rd_runtime_movers(runtime), step_us, substeps);
+                }
+            }
+        } else {
+            perf_was_enabled = 0;
+            perf_last_val[0] = 0;
+            advanced = rd_runtime_frame(runtime, scene_time, scene_serial);
+        }
+    }
     if (!advanced) {
         runtime_failed = 1;
         renderer->Clear();
@@ -3125,7 +3651,9 @@ void rd_joy_muzzleflash(int entnum, const float origin[3], const float angles[3]
     int is_melee;
     if (!wanted() || !mp_tracker_ready)
         return;
-    if (weapon == MZ_LOGIN || weapon == MZ_LOGOUT || weapon == MZ_RESPAWN || weapon == MZ_ITEMRESPAWN)
+    /* Ignore non-weapon status flashes and projectile/flame weapons (explosions use rd_joy_explosion). */
+    if (weapon == MZ_LOGIN || weapon == MZ_LOGOUT || weapon == MZ_RESPAWN || weapon == MZ_ITEMRESPAWN ||
+        weapon == MZ_ROCKET || weapon == MZ_GRENADE || weapon == RD_MP_WEAPON_FLAMETHROWER)
         return;
     is_melee = (weapon == MZ_BLACKJACK_SWING || weapon == MZ_BLACKJACK_HIT ||
         weapon == MZ_CROWBAR_SWING || weapon == MZ_CROWBAR_HIT);
@@ -3313,7 +3841,7 @@ static void flush_pending_gibs(double now)
                     uint32_t cur_inv[3] = {0u, 0u, 0u}, new_inv[3] = {0u, 0u, 0u};
                     float gpts[5][3], gdirs[5][3];
                     int rmask = 0, removed = 0;
-                    float dvec[3];
+                    float dvec[3], vxy_len, tick_sec;
                     double falloff, eff_kick;
                     int ax, cidx = best_alive->alive_skinnum & 0xff;
 
@@ -3358,14 +3886,27 @@ static void flush_pending_gibs(double now)
                         sc->flags = slot_lighting[best_alive_slot].flags;
                     }
                     sc->birth_time = now;
+                    tick_sec = (float)rd_mp_tick_interval(&mp_tracker);
+                    if (tick_sec < 0.005f || tick_sec > 0.25f)
+                        tick_sec = 0.1f;
                     for (ax = 0; ax < 3; ++ax) {
                         sc->origin[ax] = best_alive->alive_origin[ax];
                         sc->death_origin[ax] = best_alive->alive_origin[ax];
                         sc->pre_velocity[ax] = best_alive->alive_velocity[ax];
-                        sc->prev_origin[ax] = sc->origin[ax] - sc->pre_velocity[ax] * 0.1f;
                         sc->angles[ax] = best_alive->alive_angles[ax];
                         snprintf(sc->model_names[ax], sizeof sc->model_names[ax], "%s", mnames[ax]);
                     }
+                    vxy_len = (float)sqrt((double)sc->pre_velocity[0] * (double)sc->pre_velocity[0] +
+                        (double)sc->pre_velocity[1] * (double)sc->pre_velocity[1]);
+                    if (vxy_len > 600.0f) {
+                        float vscale = 600.0f / vxy_len;
+                        sc->pre_velocity[0] *= vscale;
+                        sc->pre_velocity[1] *= vscale;
+                    }
+                    if (sc->pre_velocity[2] > 400.0f) sc->pre_velocity[2] = 400.0f;
+                    if (sc->pre_velocity[2] < -400.0f) sc->pre_velocity[2] = -400.0f;
+                    for (ax = 0; ax < 3; ++ax)
+                        sc->prev_origin[ax] = sc->origin[ax] - sc->pre_velocity[ax] * tick_sec;
 
                     memset(&ev_open, 0, sizeof ev_open);
                     ev_open.version = RD_BRIDGE_VERSION;
@@ -3435,6 +3976,8 @@ void rd_joy_flush_impacts(void)
 {
     uint32_t i;
     double now = g_host.client_time_sec();
+    int local_ent = g_host.client_playernum ? (g_host.client_playernum() + 1) : 1;
+    int max_edicts = g_host.client_max_edicts ? g_host.client_max_edicts() : 1024;
     if (!wanted() || !runtime || !mp_tracker_ready || sp_game_active) {
         pending_gib_count = 0u;
         return;
@@ -3446,9 +3989,45 @@ void rd_joy_flush_impacts(void)
         if (!m->valid || m->packet_seq != mp_tracker.packet_seq)
             continue;
         entnum = m->entnum;
-        if (entnum >= 1 && entnum < g_host.client_max_edicts() &&
-            entnum != g_host.client_playernum() + 1 &&
-            g_host.client_get_live_entity(entnum, org, ang)) {
+        if (entnum == local_ent && m->origin_is_eye) {
+            /* Synchronize local-player muzzles to the exact server-tick pose so
+             * live client prediction / post-shot mouse flicks cannot misalign or
+             * overshoot same-packet TE_BLOOD / TE_SHOTGUN hits. */
+            if (g_host.client_get_live_entity && g_host.client_get_live_entity(entnum, org, ang)) {
+                float dx = org[0] - m->origin[0], dy = org[1] - m->origin[1], dz = (org[2] + 22.0f) - m->origin[2];
+                if (dx * dx + dy * dy + dz * dz < 256.0f * 256.0f) {
+                    float eye_dz = m->origin[2] - org[2];
+                    if (eye_dz < -4.0f || eye_dz > 28.0f)
+                        eye_dz = 22.0f;
+                    org[2] += eye_dz;
+                    ang[0] *= 3.0f;
+                    rd_mp_refresh_muzzle(&mp_tracker, entnum, org, ang);
+                }
+            } else if (g_host.client_pmove_origin) {
+                g_host.client_pmove_origin(org);
+                if (fabsf(org[0]) < 4094.0f && fabsf(org[1]) < 4094.0f && fabsf(org[2]) < 4094.0f) {
+                    float dx = org[0] - m->origin[0], dy = org[1] - m->origin[1], dz = (org[2] + 22.0f) - m->origin[2];
+                    if (dx * dx + dy * dy + dz * dz < 256.0f * 256.0f) {
+                        float eye_dz = m->origin[2] - org[2];
+                        if (eye_dz < -4.0f || eye_dz > 28.0f)
+                            eye_dz = 22.0f;
+                        org[2] += eye_dz;
+                        rd_mp_refresh_muzzle_origin(&mp_tracker, entnum, org);
+                    }
+                }
+            }
+        } else if (m->weapon > RD_MP_WEAPON_NPC_BASE) {
+            /* Reject kpded2/kpxded2 out-of-PVS sound-proxy slots (> MAX_CLIENTS, e.g. 2043..2047)
+             * and entities missing from this snapshot whose stale/zero angles produce fake (+1,0,0) rays. */
+            if (entnum < 1 || entnum > MAX_CLIENTS || entnum >= max_edicts ||
+                !g_host.client_get_live_entity || !g_host.client_get_live_entity(entnum, org, ang)) {
+                rd_mp_invalidate_muzzle(&mp_tracker, entnum);
+            } else {
+                ang[0] *= 3.0f;
+                rd_mp_refresh_muzzle(&mp_tracker, entnum, org, ang);
+            }
+        } else if (entnum >= 1 && entnum < max_edicts &&
+                   g_host.client_get_live_entity && g_host.client_get_live_entity(entnum, org, ang)) {
             ang[0] *= 3.0f;
             rd_mp_refresh_muzzle(&mp_tracker, entnum, org, ang);
         }
@@ -3467,7 +4046,7 @@ void rd_joy_explosion(int te_type, const float pos[3], int raw_cnt)
     if (te_type == TE_CONCUSSION_EXPLOSION_BIG ||
         te_type == TE_GRENADE_EXPLOSION || te_type == TE_GRENADE_EXPLOSION_WATER ||
         te_type == TE_EXPLOSION2 ||
-        (te_type == TE_CONCUSSION_EXPLOSION_WATER && raw_cnt >= 100)) {
+        ((te_type == TE_CONCUSSION_EXPLOSION || te_type == TE_CONCUSSION_EXPLOSION_WATER) && raw_cnt >= 100)) {
         weapon = MZ_GRENADE;
         radius = 360.0f;
         base_kick = (raw_cnt >= 100) ? (double)raw_cnt : 240.0;
@@ -3487,53 +4066,172 @@ static float dist2_3f(const float a[3], const float b[3])
     return dx * dx + dy * dy + dz * dz;
 }
 
+static float dist2_3f_clamp_aware(const float a[3], const float ref[3])
+{
+    float dx = a[0] - ref[0];
+    float dy = a[1] - ref[1];
+    float dz = a[2] - ref[2];
+    if ((ref[0] >= 4094.0f && a[0] >= 4094.0f) || (ref[0] <= -4094.0f && a[0] <= -4094.0f))
+        dx = 0.0f;
+    if ((ref[1] >= 4094.0f && a[1] >= 4094.0f) || (ref[1] <= -4094.0f && a[1] <= -4094.0f))
+        dy = 0.0f;
+    if ((ref[2] >= 4094.0f && a[2] >= 4094.0f) || (ref[2] <= -4094.0f && a[2] <= -4094.0f))
+        dz = 0.0f;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+static void nudge_camera_anchor(float pos[3], const float death_ref[3])
+{
+    static const float cam_mins[3] = {-8.0f, -8.0f, -8.0f};
+    static const float cam_maxs[3] = { 8.0f,  8.0f,  8.0f};
+    static const float pt[3] = {0.0f, 0.0f, 0.0f};
+    static const float dirs8[8][2] = {
+        { 1.0f,  0.0f}, {-1.0f,  0.0f}, { 0.0f,  1.0f}, { 0.0f, -1.0f},
+        { 0.70710678f,  0.70710678f}, {-0.70710678f,  0.70710678f},
+        { 0.70710678f, -0.70710678f}, {-0.70710678f, -0.70710678f}
+    };
+    static const float vert_only[5] = {4.0f, 8.0f, 12.0f, -4.0f, -8.0f};
+    static const float radii[5] = {4.0f, 8.0f, 12.0f, 16.0f, 20.0f};
+    static const float dzs[4] = {0.0f, 4.0f, 8.0f, -4.0f};
+    float probe[3], ep[3], frac = 1.0f;
+    int best_los = -1;
+    float best_cost2 = 1e30f;
+    float best_delta[3] = {0.0f, 0.0f, 0.0f};
+    unsigned int ri, di, zi;
+
+    if (!g_host.cm_box_trace)
+        return;
+
+    probe[0] = pos[0];
+    probe[1] = pos[1];
+    probe[2] = pos[2] + 10.0f;
+    if (!g_host.cm_box_trace(probe, probe, cam_mins, cam_maxs, 0, RD_CAM_PROBE_MASK, &frac, ep))
+        return;
+
+#define TRY_NUDGE(DX, DY, DZ) \
+    do { \
+        float cand[3], nep[3], nfrac = 1.0f; \
+        float cost2 = (DX) * (DX) + (DY) * (DY) + (DZ) * (DZ); \
+        cand[0] = probe[0] + (DX); \
+        cand[1] = probe[1] + (DY); \
+        cand[2] = probe[2] + (DZ); \
+        if (!g_host.cm_box_trace(cand, cand, cam_mins, cam_maxs, 0, RD_CAM_PROBE_MASK, &nfrac, nep)) { \
+            float lfrac = 1.0f, lep[3]; \
+            int lss = g_host.cm_box_trace(cand, pos, pt, pt, 0, MASK_SOLID, &lfrac, lep); \
+            int has_los = (!lss && lfrac >= 0.99f) ? 1 : 0; \
+            if (has_los > best_los || (has_los == best_los && cost2 < best_cost2)) { \
+                best_los = has_los; \
+                best_cost2 = cost2; \
+                best_delta[0] = (DX); \
+                best_delta[1] = (DY); \
+                best_delta[2] = (DZ); \
+            } \
+        } \
+    } while (0)
+
+    for (zi = 0; zi < 5u; ++zi)
+        TRY_NUDGE(0.0f, 0.0f, vert_only[zi]);
+
+    for (ri = 0; ri < 5u; ++ri) {
+        for (zi = 0; zi < 4u; ++zi) {
+            for (di = 0; di < 8u; ++di) {
+                TRY_NUDGE(dirs8[di][0] * radii[ri], dirs8[di][1] * radii[ri], dzs[zi]);
+            }
+        }
+    }
+
+    if (death_ref) {
+        float vx = death_ref[0] - probe[0];
+        float vy = death_ref[1] - probe[1];
+        float vz = death_ref[2] - probe[2];
+        float vlen = sqrtf(vx * vx + vy * vy + vz * vz);
+        if (vlen > 1.0f) {
+            float max_step = (vlen < 24.0f) ? vlen : 24.0f;
+            float inv = 1.0f / vlen;
+            for (ri = 1u; ri <= 4u; ++ri) {
+                float s = max_step * ((float)ri * 0.25f) * inv;
+                TRY_NUDGE(vx * s, vy * s, vz * s);
+                TRY_NUDGE(vx * s, vy * s, vz * s + 8.0f);
+            }
+        }
+    }
+#undef TRY_NUDGE
+
+    if (best_los >= 0) {
+        pos[0] += best_delta[0];
+        pos[1] += best_delta[1];
+        pos[2] += best_delta[2];
+    }
+}
+
 int rd_joy_actor_position(uint32_t entnum, float out_pos[3])
 {
     uint32_t i;
     int found = 0;
+    int is_local = 0;
+    int own_far_found = 0;
+    float own_far_pos[3] = {0.0f, 0.0f, 0.0f};
     double best_time = -1e30;
     int best_tier = -1;
     float best_dist2 = 1e30f;
     float best_pos[3] = {0.0f, 0.0f, 0.0f};
     float death_ref[3];
+    const float own_gate_d2 = 256.0f * 256.0f;
 
     if (!wanted() || !runtime || runtime_failed || !out_pos)
         return 0;
     if (sp_game_active) {
         if (entnum < RD_ENTITY_CAPACITY && sp_pending_active[entnum] &&
             sp_pending[entnum].kind == RD_EVENT_DEATH &&
-            rd_runtime_torso_origin(runtime, &sp_pending[entnum].key, out_pos))
+            rd_runtime_torso_origin(runtime, &sp_pending[entnum].key, out_pos)) {
+            nudge_camera_anchor(out_pos, NULL);
             return 1;
+        }
         return 0;
     }
     if (!mp_tracker_ready)
         return 0;
 
     g_host.client_pmove_origin(death_ref);
+    is_local = (!g_host.client_playernum || entnum == (uint32_t)(g_host.client_playernum() + 1)) ? 1 : 0;
 
-#define TRY_CAND(KEY_PTR, BIRTH_T, TIER) \
+#define TRY_CAND(KEY_PTR, BIRTH_T, TIER, ORG_A, ORG_B) \
     do { \
         float cand_pos[3]; \
         if (rd_runtime_torso_origin(runtime, (KEY_PTR), cand_pos)) { \
-            float d2 = dist2_3f(cand_pos, death_ref); \
-            double dt = (BIRTH_T) - best_time; \
-            int take = !found || (dt > 0.02) || \
-                (dt >= -0.02 && ((TIER) > best_tier || ((TIER) == best_tier && d2 < best_dist2))); \
-            if (take) { \
-                found = 1; \
-                best_time = (BIRTH_T); \
-                best_tier = (TIER); \
-                best_dist2 = d2; \
-                best_pos[0] = cand_pos[0]; \
-                best_pos[1] = cand_pos[1]; \
-                best_pos[2] = cand_pos[2]; \
+            float d2 = dist2_3f_clamp_aware(cand_pos, death_ref); \
+            float gate_d2 = d2; \
+            if ((ORG_A) != NULL) { \
+                float da = dist2_3f_clamp_aware((ORG_A), death_ref); \
+                if (da < gate_d2) gate_d2 = da; \
+            } \
+            if ((ORG_B) != NULL) { \
+                float db = dist2_3f_clamp_aware((ORG_B), death_ref); \
+                if (db < gate_d2) gate_d2 = db; \
+            } \
+            if (!is_local || gate_d2 <= own_gate_d2) { \
+                double dt = (BIRTH_T) - best_time; \
+                int take = !found || (dt > 0.02) || \
+                    (dt >= -0.02 && ((TIER) > best_tier || ((TIER) == best_tier && d2 < best_dist2))); \
+                if (take) { \
+                    found = 1; \
+                    best_time = (BIRTH_T); \
+                    best_tier = (TIER); \
+                    best_dist2 = d2; \
+                    best_pos[0] = cand_pos[0]; \
+                    best_pos[1] = cand_pos[1]; \
+                    best_pos[2] = cand_pos[2]; \
+                } \
             } \
         } \
     } while (0)
 
     if (entnum < mp_tracker.slot_capacity && mp_tracker.slots[entnum].active &&
         mp_tracker.slots[entnum].has_actor) {
-        TRY_CAND(&mp_tracker.slots[entnum].key, mp_tracker.slots[entnum].birth_time, 2);
+        const rd_mp_slot_state *self_s = &mp_tracker.slots[entnum];
+        TRY_CAND(&self_s->key, self_s->birth_time, 2, self_s->origin, self_s->death_origin);
+        if (!found && is_local && rd_runtime_torso_origin(runtime, &self_s->key, own_far_pos))
+            own_far_found = 1;
     }
     if (entnum >= 1u) {
         int skin = (int)(entnum - 1u);
@@ -3542,17 +4240,19 @@ int rd_joy_actor_position(uint32_t entnum, float out_pos[3])
             if (!s->active || !s->has_actor || s->is_player || s->modelindex != 255)
                 continue;
             if ((s->skinnum & 0xff) == skin)
-                TRY_CAND(&s->key, s->birth_time, 1);
+                TRY_CAND(&s->key, s->birth_time, 1, s->origin, s->death_origin);
         }
         for (i = 0; i < RD_MP_DETACHED_CAP; ++i) {
-            if (!mp_tracker.detached[i].active || mp_tracker.detached[i].skinnum != skin)
+            const rd_mp_detached *d = &mp_tracker.detached[i];
+            if (!d->active || d->skinnum != skin)
                 continue;
-            TRY_CAND(&mp_tracker.detached[i].key, mp_tracker.detached[i].birth_time, 1);
+            TRY_CAND(&d->key, d->birth_time, 1, d->death_origin, d->last_dead_origin);
         }
         for (i = 0; i < RD_SYNTH_CORPSE_CAP; ++i) {
-            if (!synth_corpses[i].active || synth_corpses[i].retiring || synth_corpses[i].ci_idx != skin)
+            const rd_synth_corpse *sc = &synth_corpses[i];
+            if (!sc->active || sc->retiring || sc->ci_idx != skin)
                 continue;
-            TRY_CAND(&synth_corpses[i].key, synth_corpses[i].birth_time, 2);
+            TRY_CAND(&sc->key, sc->birth_time, 2, sc->origin, sc->death_origin);
         }
     }
 #undef TRY_CAND
@@ -3639,8 +4339,15 @@ int rd_joy_actor_position(uint32_t entnum, float out_pos[3])
         }
     }
 
+    if (!found && own_far_found) {
+        found = 1;
+        best_pos[0] = own_far_pos[0];
+        best_pos[1] = own_far_pos[1];
+        best_pos[2] = own_far_pos[2];
+    }
     if (!found)
         return 0;
+    nudge_camera_anchor(best_pos, death_ref);
     out_pos[0] = best_pos[0];
     out_pos[1] = best_pos[1];
     out_pos[2] = best_pos[2];

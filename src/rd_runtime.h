@@ -121,6 +121,8 @@ const rd_runtime_asset *rd_runtime_find_model_tuple(const rd_runtime *,const rd_
     uint32_t rig,const char *const model_names[3]);
 const rd_skin_pose *rd_runtime_asset_pose(const rd_runtime_asset *,int frame);
 const rd_skin_pose *rd_runtime_clip_pose(const rd_runtime_asset *,const rd_runtime_clip *,int frame);
+int rd_runtime_interpolate_pose(const rd_runtime_asset *,const rd_skin_pose *first,
+    const rd_skin_pose *last,double fraction,rd_skin_pose *out);
 const rd_runtime_clip *rd_runtime_capture_clip(const rd_runtime_asset *,const rd_death_event *,
     const rd_snapshot_motion *,int frame);
 void rd_runtime_destroy(rd_runtime *);
@@ -130,8 +132,12 @@ void rd_runtime_reset_session(rd_runtime *,double now,double gravity_z);
 /* Rebase the clock origin of a freshly created or reset empty runtime before
  * its first rendered scene (no-op once any scene or body exists). */
 void rd_runtime_rebase_empty(rd_runtime *,double now);
+int rd_runtime_clear_actors(rd_runtime *,double now);
+void rd_runtime_detach_models(rd_runtime *);
+int rd_runtime_set_tick_seconds(rd_runtime *,double seconds);
 int rd_runtime_add_convex(rd_runtime *,const rd_convex *);
 int rd_runtime_prepare_world(rd_runtime *);
+void rd_runtime_set_water_query(rd_runtime *,rd_physics_water_fn,void *context);
 /* Snapshot endpoints use the same absolute seconds as rd_runtime_frame.
  * Model-local shape storage remains borrowed until removal or destruction. */
 rd_runtime_mover *rd_runtime_add_mover(rd_runtime *,const rd_convex *,unsigned int,
@@ -166,6 +172,7 @@ int rd_runtime_actor_authored_motion(rd_runtime *,const rd_entity_key *,const do
     unsigned int frames,double distance_scale,const double external_velocity[2]);
 int rd_runtime_actor_horizontal_carrier(rd_runtime *,const rd_entity_key *,const double external_velocity[2]);
 void rd_runtime_release_horizontal(rd_runtime *,const rd_entity_key *);
+void rd_runtime_release_vertical(rd_runtime *,const rd_entity_key *);
 int rd_runtime_corpse_geometry(const rd_runtime *,const rd_entity_key *,rd_corpse_geometry *);
 int rd_runtime_birth_geometry(const rd_runtime *,const rd_entity_key *,rd_corpse_geometry *);
 int rd_runtime_opening_geometry(const rd_runtime *,const rd_death_event *,const char *const names[3],
@@ -215,6 +222,7 @@ int rd_runtime_poses(const rd_runtime *,const rd_entity_key *,rd_skin_pose *,uns
 void rd_runtime_stats(const rd_runtime *,rd_physics_stats *,uint32_t *actors,int *failed);
 void rd_runtime_set_profile(rd_runtime *,rd_physics_profile *);
 void rd_runtime_population(const rd_runtime *,uint32_t *simulating,uint32_t *frozen);
+void rd_runtime_last_step_info(const rd_runtime *,unsigned int *steps,unsigned int *substeps,int *skipped);
 #ifdef RD_TRACKING_DIAGNOSTICS
 int rd_runtime_diagnostic_reference_path(int enabled);
 int rd_runtime_diagnostic_scaled_stops(int enabled);

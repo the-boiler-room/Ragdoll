@@ -19,6 +19,7 @@ typedef struct {
     char name[64];
     char val[64];
     float fval;
+    int flags;
     int modified;
 } mock_cvar_t;
 
@@ -48,15 +49,16 @@ static void mock_printf(const char *fmt, ...)
 static void *mock_cvar_get(const char *name, const char *val, int flags)
 {
     int i;
-    (void)flags;
     if (!name)
         return NULL;
     if (strcmp(name, "cl_ragdoll") == 0) g_saw_cl_ragdoll = 1;
     if (strcmp(name, "cl_ragdoll_bullet_impactscale") == 0) g_saw_bullet_scale = 1;
     if (strcmp(name, "cl_ragdoll_blast_impactscale") == 0) g_saw_blast_scale = 1;
     for (i = 0; i < g_cvar_count; ++i) {
-        if (strcmp(g_cvars[i].name, name) == 0)
+        if (strcmp(g_cvars[i].name, name) == 0) {
+            g_cvars[i].flags |= flags;
             return &g_cvars[i];
+        }
     }
     if (g_cvar_count >= 512)
         return NULL;
@@ -65,6 +67,7 @@ static void *mock_cvar_get(const char *name, const char *val, int flags)
         snprintf(c->name, sizeof c->name, "%s", name);
         snprintf(c->val, sizeof c->val, "%s", val ? val : "");
         c->fval = val ? (float)atof(val) : 0.0f;
+        c->flags = flags;
         c->modified = 1;
         return c;
     }
@@ -338,11 +341,34 @@ static int mock_point_contents(const float pt[3], int hn)
     (void)hn;
     return (pt && pt[2] < 0.0f) ? 1 : 0;
 }
+static int g_mock_cam_wall_enabled = 0;
+static float g_mock_cam_wall_mins[3] = {0.0f, 0.0f, 0.0f};
+static float g_mock_cam_wall_maxs[3] = {0.0f, 0.0f, 0.0f};
+static int g_mock_cam_wall_mask = 1;
+static int g_mock_sv_fps = 0;
+
+static int mock_sv_fps(void) { return g_mock_sv_fps; }
+
 static int mock_box_trace(const float s[3], const float e[3], const float mn[3], const float mx[3],
     int hn, int m, float *frac, float ep[3])
 {
     float zmin;
-    (void)mx; (void)hn; (void)m;
+    (void)hn;
+    if (g_mock_cam_wall_enabled && s && e && (m & g_mock_cam_wall_mask)) {
+        float bmin[3], bmax[3];
+        int j, inside = 1;
+        for (j = 0; j < 3; ++j) {
+            bmin[j] = g_mock_cam_wall_mins[j] - (mx ? mx[j] : 0.0f);
+            bmax[j] = g_mock_cam_wall_maxs[j] - (mn ? mn[j] : 0.0f);
+            if (s[j] <= bmin[j] || s[j] >= bmax[j])
+                inside = 0;
+        }
+        if (inside) {
+            if (frac) *frac = 0.0f;
+            if (ep) { ep[0] = s[0]; ep[1] = s[1]; ep[2] = s[2]; }
+            return 1;
+        }
+    }
     zmin = mn ? mn[2] : 0.0f;
     if (s && e && e[2] + zmin < 0.0f && s[2] + zmin > 0.0f) {
         float t = (s[2] + zmin) / ((s[2] + zmin) - (e[2] + zmin));
@@ -1812,6 +1838,209 @@ static void run_sv_fps_40_plugin_tests(const kpx_ragdoll_plugin_t *api)
     g_client_active = 0;
 }
 
+static void run_phase2_lifecycle_and_camera_tests(const kpx_ragdoll_plugin_t *api)
+{
+    static const uint32_t inv0[3] = {0u, 0u, 0u};
+    static const float ang0[3] = {0.0f, 0.0f, 0.0f};
+    const char *mnames[3];
+    float org[3] = {100.0f, 0.0f, 24.0f};
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    float pos_nudged[3] = {0.0f, 0.0f, 0.0f};
+    int step, ov_before, ov_after;
+
+    if (!load_test_mdx_set())
+        return;
+    mnames[0] = g_mdx[0].name;
+    mnames[1] = g_mdx[1].name;
+    mnames[2] = g_mdx[2].name;
+
+    g_client_active = 1;
+    g_now = 900.0;
+    g_sframe = 9000;
+    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->client_map("maps/p2_lifecycle.bsp");
+    api->set_clientinfo_models(0, "players/male_thug/", NULL);
+
+    /* 1. vid_restart detach_renderer -> relocate MDX buffers -> reattach -> zero UAF & skins rebind */
+    api->scene_clear(); g_render_ent_count = 0;
+    api->begin_snapshot(9000u, g_now);
+    api->observe_entity(1u, 1, 32, 255, 0, 0, 0, org, org[2], ang0, 0.0f, inv0, mnames);
+    api->end_snapshot();
+    for (step = 1; step <= 4; ++step) {
+        g_now += 0.1; g_sframe++;
+        api->scene_clear(); g_render_ent_count = 0;
+        g_mesh_override_count = 0;
+        api->begin_snapshot((uint32_t)g_sframe, g_now);
+        api->observe_entity(1u, 1, 32, 255, 0, 0, 231 + step - 1, org, org[2], ang0, 0.0f, inv0, mnames);
+        bind_player_parts(api, 1u, org, ang0, 231 + step - 1);
+        api->end_snapshot();
+        api->before_render(g_now, g_render_ents, g_render_ent_count);
+    }
+    ov_before = g_mesh_override_count;
+    check(ov_before == 3, "pre-vid_restart renders 3 ragdoll parts");
+
+    api->detach_renderer();
+    /* Free & relocate MDX memory to brand new heap buffers */
+    {
+        int pi;
+        for (pi = 0; pi < 3; ++pi) {
+            unsigned char *copy = (unsigned char *)malloc(g_mdx[pi].bytes);
+            if (copy) {
+                memcpy(copy, g_mdx[pi].raw, g_mdx[pi].bytes);
+                memset(g_mdx[pi].raw, 0xFE, g_mdx[pi].bytes);
+                free(g_mdx[pi].raw);
+                g_mdx[pi].raw = copy;
+            }
+        }
+    }
+    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    g_now += 0.05; g_sframe++;
+    api->scene_clear(); g_render_ent_count = 0;
+    g_mesh_override_count = 0;
+    api->begin_snapshot((uint32_t)g_sframe, g_now);
+    api->observe_entity(1u, 1, 32, 255, 0, 0, 235, org, org[2], ang0, 0.0f, inv0, mnames);
+    bind_player_parts(api, 1u, org, ang0, 235);
+    api->end_snapshot();
+    api->before_render(g_now, g_render_ents, g_render_ent_count);
+    ov_after = g_mesh_override_count;
+    check(ov_after == 3, "post-vid_restart rebinds relocated MDX buffers cleanly with 3 overrides");
+
+    /* 2. Plugin-side camera anchor wall-nudge when torso+(0,0,10) starts inside wall/window box */
+    g_pmove_origin[0] = org[0]; g_pmove_origin[1] = org[1]; g_pmove_origin[2] = org[2];
+    g_mock_cam_wall_enabled = 0;
+    check(api->actor_position(1u, pos) == 1, "baseline actor_position readable before wall probe");
+    g_mock_cam_wall_enabled = 1;
+    g_mock_cam_wall_mask = 2; /* CONTENTS_WINDOW */
+    g_mock_cam_wall_mins[0] = pos[0] + 6.0f; g_mock_cam_wall_maxs[0] = pos[0] + 64.0f;
+    g_mock_cam_wall_mins[1] = pos[1] - 200.0f; g_mock_cam_wall_maxs[1] = pos[1] + 200.0f;
+    g_mock_cam_wall_mins[2] = -64.0f; g_mock_cam_wall_maxs[2] = 256.0f;
+    check(api->actor_position(1u, pos_nudged) == 1, "actor_position succeeds against 6u window wall");
+    {
+        float probe[3] = {pos_nudged[0], pos_nudged[1], pos_nudged[2] + 10.0f};
+        float mn[3] = {-8.0f, -8.0f, -8.0f}, mx[3] = {8.0f, 8.0f, 8.0f}, ep[3], frac = 1.0f;
+        int ss = mock_box_trace(probe, probe, mn, mx, 0, 0x10003, &frac, ep);
+        check(ss == 0 && pos_nudged[0] < pos[0],
+            "plugin-side camera anchor nudge clears [-8,+8]^3 startsolid against 6u window wall");
+    }
+    g_mock_cam_wall_enabled = 0;
+
+    /* 2b. Phase 4 live ODE timing CSV telemetry (cl_ragdoll_perf_log auto-flush + path hardening) */
+    {
+        static const char *const bad_paths[5] = {
+            "..\\evil.exe",
+            "C:\\evil.csv",
+            "/abs.csv",
+            "build-opt\\..\\escape.csv",
+            "build-opt\\notcsv.txt"
+        };
+        const char *csv_path = "build-opt\\perf_telemetry_selftest.csv";
+        FILE *pf = NULL;
+        char hdr[160] = {0}, line[160] = {0};
+        int rows = 0, valid_rows = 0, bi;
+
+        /* Verify svc_stufftext hostile/traversal/non-.csv paths are rejected and never create files */
+        for (bi = 0; bi < 5; ++bi) {
+            remove(bad_paths[bi]);
+            mock_cvar_set("cl_ragdoll_perf_log", bad_paths[bi]);
+            g_now += 0.025; g_sframe++;
+            api->scene_clear(); g_render_ent_count = 0;
+            api->begin_snapshot((uint32_t)g_sframe, g_now);
+            api->observe_entity(1u, 1, 32, 255, 0, 0, 236, org, org[2], ang0, 0.0f, inv0, mnames);
+            bind_player_parts(api, 1u, org, ang0, 236);
+            api->end_snapshot();
+            api->before_render(g_now, g_render_ents, g_render_ent_count);
+            mock_cvar_set("cl_ragdoll_perf_log", "0");
+            g_now += 0.025; g_sframe++;
+            api->scene_clear(); g_render_ent_count = 0;
+            api->begin_snapshot((uint32_t)g_sframe, g_now);
+            api->observe_entity(1u, 1, 32, 255, 0, 0, 236, org, org[2], ang0, 0.0f, inv0, mnames);
+            bind_player_parts(api, 1u, org, ang0, 236);
+            api->end_snapshot();
+            api->before_render(g_now, g_render_ents, g_render_ent_count);
+            pf = fopen(bad_paths[bi], "rb");
+            check(pf == NULL, "cl_ragdoll_perf_log rejects hostile/traversal/non-csv path");
+            if (pf) { fclose(pf); remove(bad_paths[bi]); }
+        }
+
+        remove(csv_path);
+        mock_cvar_set("cl_ragdoll_perf_log", csv_path);
+        for (step = 0; step < 6; ++step) {
+            g_now += 0.025; g_sframe++;
+            api->scene_clear(); g_render_ent_count = 0;
+            api->begin_snapshot((uint32_t)g_sframe, g_now);
+            api->observe_entity(1u, 1, 32, 255, 0, 0, 236, org, org[2], ang0, 0.0f, inv0, mnames);
+            bind_player_parts(api, 1u, org, ang0, 236);
+            api->end_snapshot();
+            api->before_render(g_now, g_render_ents, g_render_ent_count);
+        }
+        mock_cvar_set("cl_ragdoll_perf_log", "0");
+        g_now += 0.025; g_sframe++;
+        api->scene_clear(); g_render_ent_count = 0;
+        api->begin_snapshot((uint32_t)g_sframe, g_now);
+        api->observe_entity(1u, 1, 32, 255, 0, 0, 236, org, org[2], ang0, 0.0f, inv0, mnames);
+        bind_player_parts(api, 1u, org, ang0, 236);
+        api->end_snapshot();
+        api->before_render(g_now, g_render_ents, g_render_ent_count);
+        pf = fopen(csv_path, "rb");
+        check(pf != NULL, "cl_ragdoll_perf_log auto-flushes CSV on 1->0 transition");
+        if (pf) {
+            if (fgets(hdr, (int)sizeof hdr, pf)) {
+                check(strncmp(hdr, "tick,scene_time,sim_actors,frozen_actors,movers,step_us,substeps", 64) == 0,
+                    "cl_ragdoll_perf_log CSV header matches Phase 4 capture_tools schema");
+            }
+            while (fgets(line, (int)sizeof line, pf)) {
+                unsigned int tk = 0u, sim = 0u, frz = 0u, mov = 0u, sub = 0u;
+                double st = 0.0, su = -1.0;
+                ++rows;
+                if (sscanf(line, "%u,%lf,%u,%u,%u,%lf,%u", &tk, &st, &sim, &frz, &mov, &su, &sub) == 7 &&
+                    sim >= 1u && su >= 0.0 && su < 1e7)
+                    ++valid_rows;
+            }
+            fclose(pf);
+        }
+        check(rows >= 5 && valid_rows == rows, "cl_ragdoll_perf_log emits valid per-tick ODE timing rows");
+        remove(csv_path);
+    }
+
+    /* 3. Same-map C.R.A.S.H. round reset clears actors without full world rebuild */
+    api->client_map("maps/p2_lifecycle.bsp");
+    check(api->has_actor(1u) == 0, "same-map client_map() purges live corpses immediately");
+
+    /* 4. Hostile .rgt clamping & malformed header protection */
+    mock_cvar_set("cl_ragdoll_impactscale", "1.25");
+    g_mock_fs_mode = MOCK_FS_SYNTH_HD;
+    g_mock_fs_mem_count = 1;
+    snprintf(g_mock_fs_mem[0].name, sizeof g_mock_fs_mem[0].name, "bad.rgt");
+    g_mock_fs_mem[0].raw = (unsigned char *)"GARBAGE HEADER\n";
+    g_mock_fs_mem[0].bytes = 15u;
+    api->apply_server_rgt("bad.rgt");
+    mock_cvar_set("cl_ragdoll_impactscale", "1.75");
+    api->disconnect();
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_impactscale") - 1.75f) < 0.01f,
+        "malformed .rgt does not clobber user cvar on disconnect");
+
+    snprintf(g_mock_fs_mem[0].name, sizeof g_mock_fs_mem[0].name, "extreme.rgt");
+    g_mock_fs_mem[0].raw = (unsigned char *)"Kingpin ragdoll tuning 3 1\ncl_ragdoll_impactscale\t31653330\n";
+    g_mock_fs_mem[0].bytes = (uint32_t)strlen((const char *)g_mock_fs_mem[0].raw);
+    api->apply_server_rgt("extreme.rgt");
+    check(mock_cvar_var_value("cl_ragdoll_impactscale") <= 20.01f &&
+          mock_cvar_var_value("cl_ragdoll_impactscale") >= 19.99f,
+        "hostile .rgt impactscale=1e30 clamped to finite upper bound (20)");
+    api->disconnect();
+    check(fabsf(mock_cvar_var_value("cl_ragdoll_impactscale") - 1.75f) < 0.01f,
+        "disconnect restores local cvar after valid clamped .rgt");
+    g_mock_fs_mem[0].raw = NULL;
+    g_mock_fs_mem[0].bytes = 0u;
+    g_mock_fs_mem_count = 0;
+    g_mock_fs_mode = MOCK_FS_NONE;
+
+    printf("ragdoll_plugin_test: Phase 2 vid_restart, camera nudge, round-reset, and RGT clamp checks passed\n");
+
+    free_test_mdx_set();
+    api->detach_renderer();
+    g_client_active = 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *dll_path = (argc > 1 && argv[1][0]) ? argv[1] : "build-opt\\ragdoll.dll";
@@ -1871,6 +2100,7 @@ int main(int argc, char **argv)
     host.add_synthetic_part = mock_add_synth;
     host.extract_entity_pose = mock_extract_pose;
     host.client_enum_inline_entities = mock_enum_inline_entities;
+    host.client_sv_fps = mock_sv_fps;
 
     check(get_api(NULL) == NULL, "rejects NULL host");
     {
@@ -1888,11 +2118,42 @@ int main(int argc, char **argv)
         check(api->plugin_version != NULL && api->plugin_version[0] != 0, "plugin version non-empty");
         check(api->init != NULL && api->shutdown != NULL && api->before_render != NULL, "core callbacks present");
 
+        /* Pre-seed stale legacy kpx_config.cfg tuning values before init (mirrors Qcommon_Init). */
+        mock_cvar_set("cl_ragdoll", "0");
+        mock_cvar_set("cl_ragdoll_tension", "0.05");
+        mock_cvar_set("cl_ragdoll_effort", "99");
+        mock_cvar_set("cl_ragdoll_impactscale", "7");
+        mock_cvar_set("cl_ragdoll_fadetime_male_thug_death1", "0");
+        mock_cvar_set("cl_ragdoll_impulse_male_thug_death1", "0 99");
+
         api->init();
         check(g_saw_cl_ragdoll == 1, "init registered cl_ragdoll");
         check(g_saw_bullet_scale == 1, "init registered cl_ragdoll_bullet_impactscale");
         check(g_saw_blast_scale == 1, "init registered cl_ragdoll_blast_impactscale");
         check(g_cmd_count >= 7, "init registered tuning/status commands");
+        {
+            int ci, archived_tuning = 0, cl_ragdoll_archived = 0;
+            for (ci = 0; ci < g_cvar_count; ++ci) {
+                if (strcmp(g_cvars[ci].name, "cl_ragdoll") == 0) {
+                    if (g_cvars[ci].flags & 1) cl_ragdoll_archived = 1;
+                } else if (strncmp(g_cvars[ci].name, "cl_ragdoll_", 11) == 0) {
+                    if (g_cvars[ci].flags & 1) archived_tuning++;
+                }
+            }
+            check(cl_ragdoll_archived == 1, "cl_ragdoll master switch remains CVAR_ARCHIVE");
+            check(archived_tuning == 0, "zero cl_ragdoll_* tuning cvars carry CVAR_ARCHIVE");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll") - 0.0f) < 1e-4f,
+                "init preserves user cl_ragdoll on/off preference");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll_tension") - 0.5f) < 1e-4f,
+                "init reverts stale cl_ragdoll_tension 0.05 back to 0.5");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll_effort") - 0.5f) < 1e-4f,
+                "init reverts stale cl_ragdoll_effort back to 0.5");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll_impactscale") - 1.0f) < 1e-4f,
+                "init reverts stale cl_ragdoll_impactscale back to 1");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll_fadetime_male_thug_death1") - 0.2f) < 1e-4f,
+                "init reverts stale fadetime back to approved default 0.2");
+            mock_cvar_set("cl_ragdoll", "1");
+        }
 
         api->begin_snapshot(10u, 1.0);
         api->end_snapshot();
@@ -1903,6 +2164,7 @@ int main(int argc, char **argv)
         run_crash_vip_plugin_tests(api);
         run_xmas_plugin_tests(api);
         run_sv_fps_40_plugin_tests(api);
+        run_phase2_lifecycle_and_camera_tests(api);
         api->disconnect();
         api->shutdown();
     }

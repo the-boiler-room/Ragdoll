@@ -25,6 +25,7 @@ void rd_joy_server_frame_end(void);
 void rd_joy_server_shutdown(void);
 
 void rd_joy_client_map(const char *mapname);
+void rd_joy_clear_corpses(void);
 void rd_joy_apply_server_rgt(const char *vfs_path);
 void rd_joy_set_clientinfo_models(int client_idx, const char *dir, const char *head_override);
 

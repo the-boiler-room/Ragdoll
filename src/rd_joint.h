@@ -46,6 +46,11 @@ int rd_joint_tracked_stop(const rd_joint_config *,const double current[4],
  * Invalid input leaves out unchanged and returns zero. */
 int rd_joint_project_target(const rd_joint_config *,const double target[4],double out[4]);
 
+/* Fast path for pre-validated rig joint configs: returns 1 on valid quaternion
+ * input and writes zero immediately when inside the allowed swing-twist cone. */
+int rd_joint_limit_error_fast(const rd_joint_config *,const double current[4],
+                              double out_error[3],double *out_radians);
+
 /* No engine timer side effects. Integer tick scheduling avoids accumulated
  * render-delta rounding. Time before the last completed tick is rejected, and large gaps are
  * reported for an explicit caller reset; no catch-up time is silently lost. */

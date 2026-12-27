@@ -5,7 +5,7 @@
 #include "rd_skin.h"
 #include <stdint.h>
 
-#define RD_PHYSICS_MAX_ACTORS 16
+#define RD_PHYSICS_MAX_ACTORS 32
 
 /* Keep the native drive comparisons on their explicitly selected controls. */
 #if defined(KP_RAGDOLL_STOCK_FULL_DEATHS) && !defined(KP_RAGDOLL_MOTION_CANDIDATE) && \
@@ -91,6 +91,8 @@ typedef struct {
     unsigned int substeps;
 } rd_physics_profile;
 void rd_physics_set_profile(rd_physics_world *,rd_physics_profile *);
+typedef int (*rd_physics_water_fn)(void *context,const double point_m[3]);
+void rd_physics_set_water_query(rd_physics_world *,rd_physics_water_fn,void *context);
 typedef struct rd_physics_body_stats_s {
     double peak_angular_speed,peak_angular_age,peak_limit_error,peak_limit_age;
     double current_speed,current_angular_speed,current_limit_error;
@@ -247,6 +249,8 @@ int rd_physics_tick_owned(rd_physics_world *,rd_physics_retire_fn,void *);
 int rd_physics_read_actor(const rd_physics_actor *actor,rd_skin_pose *poses,unsigned int count);
 int rd_physics_actor_sleeping(const rd_physics_actor *actor);
 int rd_physics_actor_frozen(const rd_physics_actor *actor);
+int rd_physics_actor_supported(const rd_physics_actor *actor);
+void rd_physics_freeze_actor_now(rd_physics_actor *actor);
 int rd_physics_read_body_stats(const rd_physics_actor *actor,unsigned int body,rd_physics_body_stats *stats);
 #ifdef RD_TRACKING_DIAGNOSTICS
 /* Test-only process setting; production builds retain the existing controller. */
@@ -257,5 +261,7 @@ double rd_physics_diagnostic_root_omega(void);
 #endif
 void rd_physics_read_stats(const rd_physics_world *world,rd_physics_stats *stats);
 int rd_physics_world_sleeping(const rd_physics_world *world);
+void rd_physics_advance_sleeping_ages(rd_physics_world *world,double dt);
+unsigned int rd_physics_last_substeps(const rd_physics_world *world);
 
 #endif

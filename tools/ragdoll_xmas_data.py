@@ -374,22 +374,29 @@ def _fit_frosty(args):
     mr_t = mr_c + np.array([3.5, 0.0, 0.0])
 
     jp = copy.deepcopy(base_fit["rig"]["joint_profiles"])
-    for k in ("twig_shoulder", "twig_elbow", "twig_wrist"):
-        jp[k] = copy.deepcopy(jp["shoulder"])
-        jp[k]["twist_degrees"] = [-145.0, 145.0]
-        jp[k]["swing_y_degrees"] = [145.0, 145.0]
-        jp[k]["swing_z_degrees"] = [145.0, 145.0]
+    jp["twig_shoulder"] = copy.deepcopy(jp["shoulder"])
+    jp["twig_shoulder"]["twist_degrees"] = [-65.0, 65.0]
+    jp["twig_shoulder"]["swing_y_degrees"] = [85.0, 85.0]
+    jp["twig_shoulder"]["swing_z_degrees"] = [95.0, 95.0]
+    jp["twig_elbow"] = copy.deepcopy(jp["shoulder"])
+    jp["twig_elbow"]["twist_degrees"] = [-15.0, 15.0]
+    jp["twig_elbow"]["swing_y_degrees"] = [65.0, 65.0]
+    jp["twig_elbow"]["swing_z_degrees"] = [65.0, 65.0]
+    jp["twig_wrist"] = copy.deepcopy(jp["shoulder"])
+    jp["twig_wrist"]["twist_degrees"] = [-45.0, 45.0]
+    jp["twig_wrist"]["swing_y_degrees"] = [45.0, 45.0]
+    jp["twig_wrist"]["swing_z_degrees"] = [45.0, 45.0]
 
     bodies_list = [
-        {"name": "pelvis", "parent": None, "head": pelvis_h.tolist(), "tail": pelvis_t.tolist(), "radius": 15.0, "mass_kg": 26.0, "fit_min_weight": 0.7},
-        {"name": "chest", "parent": "pelvis", "head": pelvis_t.tolist(), "tail": chest_t.tolist(), "radius": 11.5, "mass_kg": 18.0, "profile": "spine", "tension": 0.85, "primary_axis": [0, 0, 1], "fit_min_weight": 0.7},
-        {"name": "head", "parent": "chest", "head": chest_t.tolist(), "tail": head_t.tolist(), "radius": 8.0, "mass_kg": 4.5, "profile": "neck", "tension": 0.75, "primary_axis": [0, 0, 1], "fit_min_weight": 0.7},
+        {"name": "pelvis", "parent": None, "head": pelvis_h.tolist(), "tail": pelvis_t.tolist(), "radius": 17.5, "mass_kg": 26.0, "fit_min_weight": 0.7},
+        {"name": "chest", "parent": "pelvis", "head": pelvis_t.tolist(), "tail": chest_t.tolist(), "radius": 14.5, "mass_kg": 18.0, "profile": "spine", "tension": 0.85, "primary_axis": [0, 0, 1], "fit_min_weight": 0.7},
+        {"name": "head", "parent": "chest", "head": chest_t.tolist(), "tail": head_t.tolist(), "radius": 13.5, "mass_kg": 4.5, "profile": "neck", "tension": 0.75, "primary_axis": [0, 0, 1], "fit_min_weight": 0.7},
         {"name": "upper_arm_l", "parent": "chest", "head": sh_l.tolist(), "tail": el_l.tolist(), "radius": 1.8, "mass_kg": 1.4, "profile": "twig_shoulder", "tension": 0.5, "primary_axis": [0, 0, -1], "fit_min_weight": 0.7},
         {"name": "forearm_l", "parent": "upper_arm_l", "head": el_l.tolist(), "tail": wr_l.tolist(), "radius": 1.6, "mass_kg": 1.2, "profile": "twig_elbow", "tension": 0.45, "primary_axis": [0, -1, 0], "fit_min_weight": 0.7},
-        {"name": "hand_l", "parent": "forearm_l", "head": wr_l.tolist(), "tail": ml_t.tolist(), "radius": 4.2, "mass_kg": 2.2, "profile": "twig_wrist", "tension": 0.4, "primary_axis": [0, 0, -1], "fit_min_weight": 0.7},
+        {"name": "hand_l", "parent": "forearm_l", "head": wr_l.tolist(), "tail": ml_t.tolist(), "radius": 5.5, "mass_kg": 2.2, "profile": "twig_wrist", "tension": 0.4, "primary_axis": [0, 0, -1], "fit_min_weight": 0.7},
         {"name": "upper_arm_r", "parent": "chest", "head": sh_r.tolist(), "tail": el_r.tolist(), "radius": 1.8, "mass_kg": 1.4, "profile": "twig_shoulder", "tension": 0.5, "primary_axis": [0, 0, -1], "fit_min_weight": 0.7},
         {"name": "forearm_r", "parent": "upper_arm_r", "head": el_r.tolist(), "tail": wr_r.tolist(), "radius": 1.6, "mass_kg": 1.2, "profile": "twig_elbow", "tension": 0.45, "primary_axis": [0, -1, 0], "fit_min_weight": 0.7},
-        {"name": "hand_r", "parent": "forearm_r", "head": wr_r.tolist(), "tail": mr_t.tolist(), "radius": 4.2, "mass_kg": 2.2, "profile": "twig_wrist", "tension": 0.4, "primary_axis": [0, 0, -1], "fit_min_weight": 0.7},
+        {"name": "hand_r", "parent": "forearm_r", "head": wr_r.tolist(), "tail": mr_t.tolist(), "radius": 5.5, "mass_kg": 2.2, "profile": "twig_wrist", "tension": 0.4, "primary_axis": [0, 0, -1], "fit_min_weight": 0.7},
     ]
     rig = {
         "schema": 1,

@@ -100,6 +100,41 @@ int rd_joint_project_target(const rd_joint_config *c,const double target[4],doub
     constrain(c,q,bounded);memcpy(out,bounded,sizeof bounded);return 1;
 }
 
+int rd_joint_limit_error_fast(const rd_joint_config *c,const double current[4],
+                              double out_error[3],double *out_radians)
+{
+    double q[4],twist[4]={1,0,0,0},inverse[4],swing[4],allowed[4],boundary[4];
+    double tlen,slen,angle,y,z,ly,lz,r2,radius,tw,tw_clamped;
+    if(!c||!current||!out_error||!out_radians||!unit(current,q))return 0;
+    tlen=sqrt(q[0]*q[0]+q[1]*q[1]);
+    if(tlen>1e-12){twist[0]=q[0]/tlen;twist[1]=q[1]/tlen;}
+    inverse[0]=twist[0];inverse[1]=-twist[1];inverse[2]=inverse[3]=0;
+    multiply(q,inverse,swing);
+    slen=sqrt(swing[2]*swing[2]+swing[3]*swing[3]);
+    angle=slen>1e-12?2*atan2(slen,swing[0])/slen:2;
+    y=swing[2]*angle;z=swing[3]*angle;
+    ly=y<0?c->swing_y_negative:c->swing_y_positive;
+    lz=z<0?c->swing_z_negative:c->swing_z_positive;
+    r2=(y/ly)*(y/ly)+(z/lz)*(z/lz);
+    tw=2*atan2(twist[1],twist[0]);
+    tw_clamped=clamp(tw,c->twist_min,c->twist_max);
+    if(r2<=1.0&&tw==tw_clamped){
+        out_error[0]=out_error[1]=out_error[2]=0.0;
+        *out_radians=0.0;
+        return 1;
+    }
+    if(r2>1.0){radius=sqrt(r2);y/=radius;z/=radius;}
+    slen=sqrt(y*y+z*z);
+    angle=slen>1e-12?sin(slen/2)/slen:0.5;
+    allowed[0]=cos(slen/2);allowed[1]=0;
+    allowed[2]=y*angle;allowed[3]=z*angle;
+    twist[0]=cos(tw_clamped/2);twist[1]=sin(tw_clamped/2);
+    multiply(allowed,twist,boundary);
+    error_vector(q,boundary,out_error);
+    *out_radians=norm3(out_error);
+    return 1;
+}
+
 static double drive_strength(const rd_joint_config *c,double age)
 {
     double u=clamp((age-c->relax_start)/(c->relax_end-c->relax_start),0,1);
