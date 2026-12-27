@@ -1390,7 +1390,7 @@ void rd_mp_end_snapshot(rd_mp_tracker *t, rd_runtime *r, double now)
 }
 
 static const rd_mp_muzzle *match_muzzle_for_impact_ex(const rd_mp_tracker *t, const float pos[3],
-    uint32_t packet_seq, int has_packet_seq, double now, int exclude_entnum);
+    const float *impact_normal, uint32_t packet_seq, int has_packet_seq, double now, int exclude_entnum);
 static void compute_muzzle_ray_dir(const rd_mp_muzzle *m, const float pos[3], float ray_dir[3]);
 
 static int should_prefer_hit(const rd_mp_recent_hit *cand, float cand_dist,
@@ -1624,22 +1624,35 @@ int rd_mp_observe_entity(
                         int need_rematch = 0;
                         if (!rh->radial && (!rh->dir_valid || rh->shooter_entnum == (int)slot_num)) {
                             need_rematch = 1;
-                        } else if (!rh->radial && rh->shooter_entnum > 0 &&
-                                   (uint32_t)rh->shooter_entnum < t->slot_capacity) {
-                            const rd_mp_slot_state *sh = &t->slots[rh->shooter_entnum];
-                            if (sh->active && !sh->has_actor && fabs(t->now - sh->last_seen_time) <= 0.35) {
-                                float sdx = vcenter[0] - sh->origin[0];
-                                float sdy = vcenter[1] - sh->origin[1];
-                                float sdz = vcenter[2] - (sh->origin[2] + 22.0f);
+                        } else if (!rh->radial) {
+                            float sh_eye[3];
+                            int has_sh_eye = 0;
+                            if (rh->shooter_entnum > 0 && (uint32_t)rh->shooter_entnum < t->slot_capacity) {
+                                const rd_mp_slot_state *sh = &t->slots[rh->shooter_entnum];
+                                if (sh->active && !sh->has_actor && fabs(t->now - sh->last_seen_time) <= 0.35) {
+                                    sh_eye[0] = sh->origin[0];
+                                    sh_eye[1] = sh->origin[1];
+                                    sh_eye[2] = sh->origin[2] + 22.0f;
+                                    has_sh_eye = 1;
+                                }
+                            }
+                            if (!has_sh_eye && rh->shooter_origin_valid) {
+                                memcpy(sh_eye, rh->shooter_origin, sizeof sh_eye);
+                                has_sh_eye = 1;
+                            }
+                            if (has_sh_eye) {
+                                float sdx = vcenter[0] - sh_eye[0];
+                                float sdy = vcenter[1] - sh_eye[1];
+                                float sdz = vcenter[2] - sh_eye[2];
                                 float slen = sqrtf(sdx * sdx + sdy * sdy + sdz * sdz);
                                 float salong = sdx * rh->dir[0] + sdy * rh->dir[1] + sdz * rh->dir[2];
-                                if (slen > 1.0f && salong < 12.0f && (salong / slen) < 0.45f)
+                                if (slen > 16.0f && (salong < 12.0f || (salong / slen) < 0.35f))
                                     need_rematch = 1;
                             }
                         }
                         if (need_rematch) {
                             const rd_mp_muzzle *m2 = match_muzzle_for_impact_ex(
-                                t, rh->point, rh->packet_seq, 1, rh->time, (int)slot_num);
+                                t, rh->point, NULL, rh->packet_seq, 1, rh->time, (int)slot_num);
                             rd_mp_recent_hit cand;
                             rd_mp_weapon_kick wk2;
                             if (!m2)
@@ -1657,6 +1670,8 @@ int rd_mp_observe_entity(
                             cand.is_shotgun = wk2.is_shotgun;
                             cand.shooter_dist = vec3_dist(rh->point, m2->origin);
                             cand.shooter_entnum = m2->entnum;
+                            memcpy(cand.shooter_origin, m2->origin, sizeof cand.shooter_origin);
+                            cand.shooter_origin_valid = 1;
                             cand.dir_valid = 1;
                             if (should_prefer_hit(&cand, d, best_rh, best_dist)) {
                                 best_rh_storage = cand;
@@ -1746,6 +1761,9 @@ int rd_mp_observe_entity(
                     }
                 } else {
                     int pellet_count = 1;
+                    float hit_dir[3];
+                    float sh_eye[3];
+                    int has_sh_eye = 0;
                     if (best_rh->is_shotgun) {
                         uint32_t k;
                         int cnt = 0, dist_floor = 1;
@@ -1784,21 +1802,63 @@ int rd_mp_observe_entity(
                         if (pellet_count > 10)
                             pellet_count = 10;
                     }
+                    memcpy(hit_dir, best_rh->dir, sizeof hit_dir);
+                    /* Hard invariant: a bullet fired by a tracked live or local shooter can
+                     * never launch the victim back toward that shooter. */
+                    if (best_rh->shooter_entnum > 0 && (uint32_t)best_rh->shooter_entnum < t->slot_capacity) {
+                        const rd_mp_slot_state *sh = &t->slots[best_rh->shooter_entnum];
+                        if (sh->active && !sh->has_actor && fabs(t->now - sh->last_seen_time) <= 0.35) {
+                            sh_eye[0] = sh->origin[0];
+                            sh_eye[1] = sh->origin[1];
+                            sh_eye[2] = sh->origin[2] + 22.0f;
+                            has_sh_eye = 1;
+                        }
+                    }
+                    if (!has_sh_eye && best_rh->shooter_origin_valid) {
+                        memcpy(sh_eye, best_rh->shooter_origin, sizeof sh_eye);
+                        has_sh_eye = 1;
+                    }
+                    if (has_sh_eye) {
+                        float adx = vcenter[0] - sh_eye[0];
+                        float ady = vcenter[1] - sh_eye[1];
+                        float adz = vcenter[2] - sh_eye[2];
+                        float hlen = sqrtf(adx * adx + ady * ady);
+                        if (hlen > 12.0f) {
+                            float hdot = (adx * hit_dir[0] + ady * hit_dir[1]) / hlen;
+                            if (hdot < 0.15f) {
+                                float alen = sqrtf(adx * adx + ady * ady + adz * adz);
+                                if (alen > 1.0f) {
+                                    hit_dir[0] = adx / alen;
+                                    hit_dir[1] = ady / alen;
+                                    hit_dir[2] = adz / alen;
+                                    if (hit_dir[2] > 0.15f) {
+                                        float nh = sqrtf(hit_dir[0] * hit_dir[0] + hit_dir[1] * hit_dir[1]);
+                                        if (nh > 1e-4f) {
+                                            float sc = sqrtf(1.0f - 0.15f * 0.15f) / nh;
+                                            hit_dir[0] *= sc;
+                                            hit_dir[1] *= sc;
+                                            hit_dir[2] = 0.15f;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     s->impact_radial = 0u;
                     s->impact_kick = (float)best_rh->kick;
                     memcpy(s->impact_point, best_rh->point, sizeof s->impact_point);
-                    memcpy(s->impact_direction, best_rh->dir, sizeof s->impact_direction);
+                    memcpy(s->impact_direction, hit_dir, sizeof s->impact_direction);
                     s->impact_delta_valid = 1;
                     {
-                        float dz_dir = (best_rh->dir[2] > 0.25f) ? (best_rh->dir[2] - 0.25f)
-                            : ((best_rh->dir[2] < 0.0f) ? best_rh->dir[2] : 0.0f);
+                        float dz_dir = (hit_dir[2] > 0.25f) ? (hit_dir[2] - 0.25f)
+                            : ((hit_dir[2] < 0.0f) ? hit_dir[2] : 0.0f);
                         float vz_pre = clamp_gunshot_pre_vz(v_pre[2]);
                         float vxy_pre[2];
-                        damp_incoming_gunshot_xy(v_pre, best_rh->dir, vxy_pre);
+                        damp_incoming_gunshot_xy(v_pre, hit_dir, vxy_pre);
                         for (i = 0; i < 2; ++i) {
                             s->impact_delta[i] = best_rh->is_shotgun
-                                ? best_rh->dir[i] * (float)(2.5 * RD_MP_BULLET_HORIZ_MULT * best_rh->kick * (double)pellet_count)
-                                : best_rh->dir[i] * (float)(2.5 * RD_MP_BULLET_HORIZ_MULT * best_rh->kick);
+                                ? hit_dir[i] * (float)(2.5 * RD_MP_BULLET_HORIZ_MULT * best_rh->kick * (double)pellet_count)
+                                : hit_dir[i] * (float)(2.5 * RD_MP_BULLET_HORIZ_MULT * best_rh->kick);
                             s->launch_velocity[i] = vxy_pre[i] + s->impact_delta[i];
                         }
                         s->impact_delta[2] = dz_dir * (float)(2.5 * best_rh->kick);
@@ -1827,8 +1887,8 @@ int rd_mp_observe_entity(
                             int group = -1;
                             int traced;
                             for (j = 0; j < 3u; ++j) {
-                                rstart[j] = best_rh->point[j] - best_rh->dir[j] * 24.0f;
-                                rend[j] = best_rh->point[j] + best_rh->dir[j] * 32.0f;
+                                rstart[j] = best_rh->point[j] - hit_dir[j] * 24.0f;
+                                rend[j] = best_rh->point[j] + hit_dir[j] * 32.0f;
                             }
                             traced = rd_corpse_trace(&geom, rstart, rend, 2.5f, &cap_idx, &frac, nrm);
                             if (traced) {
@@ -2302,6 +2362,33 @@ void rd_mp_refresh_muzzle(rd_mp_tracker *t, int entnum, const float origin[3], c
     }
 }
 
+void rd_mp_refresh_muzzle_origin(rd_mp_tracker *t, int entnum, const float origin[3])
+{
+    uint32_t i;
+    if (!t || !origin)
+        return;
+    for (i = 0; i < RD_MP_MUZZLE_CAP; ++i) {
+        rd_mp_muzzle *m = &t->muzzles[i];
+        if (!m->valid || m->entnum != entnum || m->packet_seq != t->packet_seq)
+            continue;
+        memcpy(m->origin, origin, sizeof m->origin);
+        if (!m->origin_is_eye)
+            m->origin[2] += 22.0f;
+    }
+}
+
+void rd_mp_invalidate_muzzle(rd_mp_tracker *t, int entnum)
+{
+    uint32_t i;
+    if (!t)
+        return;
+    for (i = 0; i < RD_MP_MUZZLE_CAP; ++i) {
+        rd_mp_muzzle *m = &t->muzzles[i];
+        if (m->valid && m->entnum == entnum && m->packet_seq == t->packet_seq)
+            m->valid = 0;
+    }
+}
+
 static int find_live_hit_slot(const rd_mp_tracker *t, const float pos[3], double now)
 {
     uint32_t i;
@@ -2366,13 +2453,13 @@ static void compute_muzzle_ray_dir(const rd_mp_muzzle *m, const float pos[3], fl
     float len = sqrtf(dx * dx + dy * dy + dz * dz);
     float along = dx * m->dir[0] + dy * m->dir[1] + dz * m->dir[2];
 
-    if (len > 1.0f && along >= 24.0f) {
-        float dot;
+    if (len > 1.0f && along >= 12.0f) {
+        float dot, min_dot = (along >= 24.0f) ? 0.65f : 0.75f;
         ray_dir[0] = dx / len;
         ray_dir[1] = dy / len;
         ray_dir[2] = dz / len;
         dot = ray_dir[0] * m->dir[0] + ray_dir[1] * m->dir[1] + ray_dir[2] * m->dir[2];
-        if (dot < 0.75f)
+        if (dot < min_dot)
             memcpy(ray_dir, m->dir, 3u * sizeof(float));
     } else {
         memcpy(ray_dir, m->dir, 3u * sizeof(float));
@@ -2394,11 +2481,15 @@ static void compute_muzzle_ray_dir(const rd_mp_muzzle *m, const float pos[3], fl
 }
 
 static const rd_mp_muzzle *match_muzzle_for_impact_ex(const rd_mp_tracker *t, const float pos[3],
-    uint32_t packet_seq, int has_packet_seq, double now, int exclude_entnum)
+    const float *impact_normal, uint32_t packet_seq, int has_packet_seq, double now, int exclude_entnum)
 {
     const rd_mp_muzzle *best_same = NULL, *best_any = NULL, *best_overshoot = NULL, *best_wide = NULL;
     double best_same_err = 1e30, best_any_err = 1e30, best_over_err = 1e30, best_wide_err = 1e30;
+    float nlen = 0.0f;
     uint32_t i;
+
+    if (impact_normal)
+        nlen = sqrtf(impact_normal[0] * impact_normal[0] + impact_normal[1] * impact_normal[1] + impact_normal[2] * impact_normal[2]);
 
     for (i = 0; i < RD_MP_MUZZLE_CAP; ++i) {
         const rd_mp_muzzle *m = &t->muzzles[i];
@@ -2408,6 +2499,15 @@ static const rd_mp_muzzle *match_muzzle_for_impact_ex(const rd_mp_tracker *t, co
             continue;
         if (exclude_entnum > 0 && m->entnum == exclude_entnum)
             continue;
+        /* A front-facing impact surface/blood normal opposes the incoming bullet direction;
+         * reject a shooter behind the struck face firing in the same direction as the outward normal. */
+        if (nlen > 0.5f && !m->is_melee) {
+            double ndot = ((double)m->dir[0] * impact_normal[0] +
+                           (double)m->dir[1] * impact_normal[1] +
+                           (double)m->dir[2] * impact_normal[2]) / (double)nlen;
+            if (ndot > 0.45)
+                continue;
+        }
         dx = (double)pos[0] - m->origin[0];
         dy = (double)pos[1] - m->origin[1];
         dz = (double)pos[2] - m->origin[2];
@@ -2604,7 +2704,9 @@ int rd_mp_bullet_impact_ex(rd_mp_tracker *t, rd_runtime *r, int te_type, const f
     memset(&best_geom, 0, sizeof best_geom);
 
     victim_hint = find_live_hit_slot(t, pos, now);
-    best_muzzle = (rd_mp_muzzle *)match_muzzle_for_impact_ex(t, pos, packet_seq, has_packet_seq, now, victim_hint);
+    best_muzzle = (rd_mp_muzzle *)match_muzzle_for_impact_ex(t, pos,
+        (has_dir && dir && te_type != 52) ? dir : NULL,
+        packet_seq, has_packet_seq, now, victim_hint);
     if (best_muzzle) {
         float dx = pos[0] - best_muzzle->origin[0];
         float dy = pos[1] - best_muzzle->origin[1];
@@ -2671,6 +2773,11 @@ int rd_mp_bullet_impact_ex(rd_mp_tracker *t, rd_runtime *r, int te_type, const f
         rh->packet_seq = packet_seq;
         rh->time = now;
         rh->shooter_entnum = best_muzzle ? best_muzzle->entnum : -1;
+        rh->shooter_origin_valid = best_muzzle ? 1 : 0;
+        if (best_muzzle)
+            memcpy(rh->shooter_origin, best_muzzle->origin, sizeof rh->shooter_origin);
+        else
+            memset(rh->shooter_origin, 0, sizeof rh->shooter_origin);
         rh->dir_valid = dir_valid;
         rh->te_type = te_type;
         rh->fallback_kick = fallback_kick;

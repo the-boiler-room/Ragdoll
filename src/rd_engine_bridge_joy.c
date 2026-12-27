@@ -3491,7 +3491,9 @@ void rd_joy_muzzleflash(int entnum, const float origin[3], const float angles[3]
     int is_melee;
     if (!wanted() || !mp_tracker_ready)
         return;
-    if (weapon == MZ_LOGIN || weapon == MZ_LOGOUT || weapon == MZ_RESPAWN || weapon == MZ_ITEMRESPAWN)
+    /* Ignore non-weapon status flashes and projectile/flame weapons (explosions use rd_joy_explosion). */
+    if (weapon == MZ_LOGIN || weapon == MZ_LOGOUT || weapon == MZ_RESPAWN || weapon == MZ_ITEMRESPAWN ||
+        weapon == MZ_ROCKET || weapon == MZ_GRENADE || weapon == RD_MP_WEAPON_FLAMETHROWER)
         return;
     is_melee = (weapon == MZ_BLACKJACK_SWING || weapon == MZ_BLACKJACK_HIT ||
         weapon == MZ_CROWBAR_SWING || weapon == MZ_CROWBAR_HIT);
@@ -3814,6 +3816,8 @@ void rd_joy_flush_impacts(void)
 {
     uint32_t i;
     double now = g_host.client_time_sec();
+    int local_ent = g_host.client_playernum ? (g_host.client_playernum() + 1) : 1;
+    int max_edicts = g_host.client_max_edicts ? g_host.client_max_edicts() : 1024;
     if (!wanted() || !runtime || !mp_tracker_ready || sp_game_active) {
         pending_gib_count = 0u;
         return;
@@ -3825,9 +3829,45 @@ void rd_joy_flush_impacts(void)
         if (!m->valid || m->packet_seq != mp_tracker.packet_seq)
             continue;
         entnum = m->entnum;
-        if (entnum >= 1 && entnum < g_host.client_max_edicts() &&
-            entnum != g_host.client_playernum() + 1 &&
-            g_host.client_get_live_entity(entnum, org, ang)) {
+        if (entnum == local_ent && m->origin_is_eye) {
+            /* Synchronize local-player muzzles to the exact server-tick pose so
+             * live client prediction / post-shot mouse flicks cannot misalign or
+             * overshoot same-packet TE_BLOOD / TE_SHOTGUN hits. */
+            if (g_host.client_get_live_entity && g_host.client_get_live_entity(entnum, org, ang)) {
+                float dx = org[0] - m->origin[0], dy = org[1] - m->origin[1], dz = (org[2] + 22.0f) - m->origin[2];
+                if (dx * dx + dy * dy + dz * dz < 256.0f * 256.0f) {
+                    float eye_dz = m->origin[2] - org[2];
+                    if (eye_dz < -4.0f || eye_dz > 28.0f)
+                        eye_dz = 22.0f;
+                    org[2] += eye_dz;
+                    ang[0] *= 3.0f;
+                    rd_mp_refresh_muzzle(&mp_tracker, entnum, org, ang);
+                }
+            } else if (g_host.client_pmove_origin) {
+                g_host.client_pmove_origin(org);
+                if (fabsf(org[0]) < 4094.0f && fabsf(org[1]) < 4094.0f && fabsf(org[2]) < 4094.0f) {
+                    float dx = org[0] - m->origin[0], dy = org[1] - m->origin[1], dz = (org[2] + 22.0f) - m->origin[2];
+                    if (dx * dx + dy * dy + dz * dz < 256.0f * 256.0f) {
+                        float eye_dz = m->origin[2] - org[2];
+                        if (eye_dz < -4.0f || eye_dz > 28.0f)
+                            eye_dz = 22.0f;
+                        org[2] += eye_dz;
+                        rd_mp_refresh_muzzle_origin(&mp_tracker, entnum, org);
+                    }
+                }
+            }
+        } else if (m->weapon > RD_MP_WEAPON_NPC_BASE) {
+            /* Reject kpded2/kpxded2 out-of-PVS sound-proxy slots (> MAX_CLIENTS, e.g. 2043..2047)
+             * and entities missing from this snapshot whose stale/zero angles produce fake (+1,0,0) rays. */
+            if (entnum < 1 || entnum > MAX_CLIENTS || entnum >= max_edicts ||
+                !g_host.client_get_live_entity || !g_host.client_get_live_entity(entnum, org, ang)) {
+                rd_mp_invalidate_muzzle(&mp_tracker, entnum);
+            } else {
+                ang[0] *= 3.0f;
+                rd_mp_refresh_muzzle(&mp_tracker, entnum, org, ang);
+            }
+        } else if (entnum >= 1 && entnum < max_edicts &&
+                   g_host.client_get_live_entity && g_host.client_get_live_entity(entnum, org, ang)) {
             ang[0] *= 3.0f;
             rd_mp_refresh_muzzle(&mp_tracker, entnum, org, ang);
         }

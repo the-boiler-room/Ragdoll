@@ -213,6 +213,8 @@ typedef struct {
     uint32_t packet_seq;
     double time;
     int shooter_entnum;
+    float shooter_origin[3];
+    int shooter_origin_valid;
     int dir_valid;
     int te_type;
     double fallback_kick;
@@ -349,6 +351,8 @@ void rd_mp_record_muzzle(rd_mp_tracker *t, int entnum, const float origin[3], co
 void rd_mp_record_muzzle_ex(rd_mp_tracker *t, int entnum, const float origin[3], const float angles[3],
     int weapon, int silenced, int origin_is_eye, int is_melee, double now);
 void rd_mp_refresh_muzzle(rd_mp_tracker *t, int entnum, const float origin[3], const float angles[3]);
+void rd_mp_refresh_muzzle_origin(rd_mp_tracker *t, int entnum, const float origin[3]);
+void rd_mp_invalidate_muzzle(rd_mp_tracker *t, int entnum);
 void rd_mp_queue_bullet_impact(rd_mp_tracker *t, int te_type, const float pos[3], const float dir[3],
     int has_dir, double fallback_kick, double now);
 int rd_mp_flush_impacts(rd_mp_tracker *t, rd_runtime *r, double now);

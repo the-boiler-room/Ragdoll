@@ -5706,6 +5706,487 @@ static void test_death_anim_gravity_and_rooftop_fall(void)
     printf("ragdoll_mp_test: rooftop gravity fall and grounded death-anim friction checks passed\n");
 }
 
+static void test_shotgun_proxy_filter_and_away_invariant(void)
+{
+    const char *mnames[3] = {
+        "players/male_thug/head.mdx",
+        "players/male_thug/legs.mdx",
+        "players/male_thug/body.mdx"
+    };
+    uint32_t inv0[3] = {0u, 0u, 0u};
+
+    /* 1. Proxy muzzle invalidation: out-of-PVS kpded2 sound proxy (entnum=2046, zero angles)
+     * invalidated before flush must NOT launch victim along fake (+1,0,0) ray. */
+    {
+        rd_runtime *r = create_test_runtime(10.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0;
+        float vic[3] = {100.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 180.0f, 0.0f};
+        float proxy_org[3] = {0.0f, 0.0f, 24.0f}, proxy_ang[3] = {0.0f, 0.0f, 0.0f};
+        float hit_pt[3] = {100.0f, 0.0f, 40.0f};
+
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+        rd_mp_begin_snapshot(&t, 100u, 10.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, vic, vic[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 10.0);
+
+        rd_mp_record_muzzle_ex(&t, 2046, proxy_org, proxy_ang, 2 /* MZ_SHOTGUN */, 0, 0, 0, 10.1);
+        rd_mp_queue_bullet_impact(&t, 2 /* TE_BLOOD */, hit_pt, NULL, 0, 2.0, 10.1);
+        rd_mp_invalidate_muzzle(&t, 2046);
+        rd_mp_flush_impacts(&t, r, 10.1);
+
+        rd_mp_begin_snapshot(&t, 101u, 10.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, vic, vic[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 10.1);
+        CHECK(has_rd == 1 && ev.impact_valid == 0u,
+            "invalidated sound-proxy muzzle produces no fake directional launch");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 2. Local predicted-eye refresh: local shotgun shooter whose predicted eye overshot
+     * and flicked off-axis gets refreshed to exact server-tick pose and pushes victim +X away. */
+    {
+        rd_runtime *r = create_test_runtime(20.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0;
+        float vic0[3] = {120.0f, 0.0f, 24.0f}, vic1[3] = {96.0f, 0.0f, 24.0f};
+        float ang[3] = {0.0f, 180.0f, 0.0f};
+        float pred_eye[3] = {104.0f, 10.0f, 46.0f}, flick_ang[3] = {0.0f, 65.0f, 0.0f};
+        float srv_eye[3] = {56.0f, 0.0f, 46.0f}, srv_ang[3] = {0.0f, 0.0f, 0.0f};
+        float hit_pt[3] = {92.0f, 0.0f, 40.0f}, hit_nrm[3] = {-1.0f, 0.0f, 0.0f};
+        int k;
+
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+        rd_mp_begin_snapshot(&t, 200u, 20.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, vic0, vic0[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 20.0);
+
+        rd_mp_record_muzzle_ex(&t, 1, pred_eye, flick_ang, 2 /* MZ_SHOTGUN */, 0, 1, 0, 20.1);
+        for (k = 0; k < 6; ++k)
+            rd_mp_queue_bullet_impact(&t, 2 /* TE_BLOOD */, hit_pt, hit_nrm, 1, 50.0, 20.1);
+        rd_mp_refresh_muzzle(&t, 1, srv_eye, srv_ang);
+        rd_mp_flush_impacts(&t, r, 20.1);
+
+        rd_mp_begin_snapshot(&t, 201u, 20.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, vic1, vic1[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 20.1);
+        CHECK(has_rd == 1 && ev.impact_valid == 1u && ev.impact_direction[0] > 0.8f &&
+              ev.velocity[0] > 150.0f,
+            "refreshed local shotgun muzzle launches charging victim strongly +X away");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 3. Impact-normal opposition rejects shooter standing behind victim firing into back of hit face. */
+    {
+        rd_runtime *r = create_test_runtime(30.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0;
+        float vic[3] = {100.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 180.0f, 0.0f};
+        float back_sh[3] = {150.0f, 0.0f, 46.0f}, back_ang[3] = {0.0f, 180.0f, 0.0f};
+        float front_sh[3] = {20.0f, 0.0f, 46.0f}, front_ang[3] = {0.0f, 0.0f, 0.0f};
+        float hit_pt[3] = {88.0f, 0.0f, 40.0f}, outward_nrm[3] = {-1.0f, 0.0f, 0.0f};
+
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+        rd_mp_begin_snapshot(&t, 300u, 30.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, vic, vic[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 30.0);
+
+        /* Behind shooter is closer (62u) than front shooter (68u), but its ray agrees with outward normal (-X). */
+        rd_mp_record_muzzle_ex(&t, 3, back_sh, back_ang, 2 /* MZ_SHOTGUN */, 0, 0, 0, 30.1);
+        rd_mp_record_muzzle_ex(&t, 1, front_sh, front_ang, 2 /* MZ_SHOTGUN */, 0, 1, 0, 30.1);
+        rd_mp_queue_bullet_impact(&t, 1 /* TE_SHOTGUN */, hit_pt, outward_nrm, 1, 50.0, 30.1);
+        rd_mp_flush_impacts(&t, r, 30.1);
+
+        rd_mp_begin_snapshot(&t, 301u, 30.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, vic, vic[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 30.1);
+        CHECK(has_rd == 1 && ev.impact_valid == 1u && ev.impact_direction[0] > 0.8f,
+            "impact normal rejects behind-target shooter and matches front-side shotgun");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 4. Hard away-from-shooter invariant guarantees even a local muzzle slightly mis-aimed
+     * past a moving victim never launches the corpse backward toward the shooter. */
+    {
+        rd_runtime *r = create_test_runtime(40.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0;
+        float vic[3] = {100.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 180.0f, 0.0f};
+        float sh_eye[3] = {20.0f, 0.0f, 46.0f}, sh_ang[3] = {0.0f, 0.0f, 0.0f};
+        float hit_pt[3] = {96.0f, 0.0f, 40.0f};
+
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+        rd_mp_begin_snapshot(&t, 400u, 40.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, vic, vic[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 40.0);
+
+        rd_mp_record_muzzle_ex(&t, 1, sh_eye, sh_ang, 2 /* MZ_SHOTGUN */, 0, 1, 0, 40.1);
+        rd_mp_queue_bullet_impact(&t, 2 /* TE_BLOOD */, hit_pt, NULL, 0, 50.0, 40.1);
+        rd_mp_flush_impacts(&t, r, 40.1);
+        /* Corrupt stored ray dir to point backward (-X) to test the final invariant directly. */
+        t.recent_hits[(t.hit_cursor - 1u) % RD_MP_RECENT_HIT_CAP].dir[0] = -1.0f;
+        t.recent_hits[(t.hit_cursor - 1u) % RD_MP_RECENT_HIT_CAP].dir[1] = 0.0f;
+        t.recent_hits[(t.hit_cursor - 1u) % RD_MP_RECENT_HIT_CAP].dir[2] = 0.0f;
+
+        rd_mp_begin_snapshot(&t, 401u, 40.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 231, vic, vic[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 40.1);
+        CHECK(has_rd == 1 && ev.impact_valid == 1u && ev.impact_direction[0] > 0.8f &&
+              ev.velocity[0] > 100.0f,
+            "away-from-shooter invariant flips backward ray away from local shooter");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    printf("ragdoll_mp_test: shotgun proxy filter, local refresh, impact normal, and away-invariant checks passed\n");
+}
+
+static double torso_up_z_from_poses(const rd_skin_pose poses[15])
+{
+    double dx = poses[1].position[0] - poses[0].position[0];
+    double dy = poses[1].position[1] - poses[0].position[1];
+    double dz = poses[1].position[2] - poses[0].position[2];
+    double len = sqrt(dx * dx + dy * dy + dz * dz);
+    return (len > 1e-6) ? (dz / len) : 0.0;
+}
+
+static void test_root_balance_collapse_no_flip_after_knockdown(void)
+{
+    const char *mnames[3] = {
+        "players/male_thug/head.mdx",
+        "players/male_thug/legs.mdx",
+        "players/male_thug/body.mdx"
+    };
+    test_mdx_t mdx[3];
+    uint32_t inv0[3] = {0u, 0u, 0u};
+
+    CHECK(load_mdx(mnames[0], &mdx[0]) && load_mdx(mnames[1], &mdx[1]) && load_mdx(mnames[2], &mdx[2]),
+        "loaded male_thug mdx for root-balance collapse test");
+
+    /* 1. Knocked-down death3 (1.9s fade window): heavy high-torso hit tips corpse flat onto floor;
+     * world-space root motor yields permanently so corpse never flips back upright during remaining clip. */
+    {
+        rd_runtime *r = create_test_runtime(10.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, i;
+        uint32_t rf = 2u;
+        float org[3] = {0.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        float hit_pt[3] = {0.0f, 0.0f, 52.0f}, hit_dir[3] = {0.0f, 1.0f, 0.05f};
+        rd_skin_pose poses[15];
+        double min_up = 1.0, max_up_after_down = -1.0, end_up = 0.0;
+        float end_pel[3] = {0.0f, 0.0f, 0.0f};
+        int knocked_down = 0;
+
+        CHECK(r != NULL && rd_runtime_set_clip_fade(r, "male_thug", 266u, 293u, 1.9, 0.2) == 1,
+            "configured death3 1.9s fade for knockdown test");
+        rd_runtime_set_impulses(r, 1.0, 500.0);
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_begin_snapshot(&t, 100u, 10.0);
+        rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 0, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 10.0);
+
+        rd_mp_begin_snapshot(&t, 101u, 10.1);
+        rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 266, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, mdx, 266),
+            "spawned death3 actor for knockdown test");
+        rd_runtime_release_horizontal(r, &ev.key);
+        rd_runtime_release_vertical(r, &ev.key);
+        /* Deliver a heavy sideways high-torso hit to knock the dying body onto its side/back. */
+        {
+            rd_runtime_impulse_stats ist;
+            rd_runtime_weapon_hit(r, &ev.key, hit_pt, hit_dir, 420.0, 20.0, 0u);
+            rd_runtime_impulses(r, &ist);
+            CHECK(ist.applied == 1u && ist.last_impulse > 100.0,
+                "knockdown impulse actually applied to upper torso");
+        }
+        rd_mp_end_snapshot(&t, r, 10.1);
+
+        for (i = 1; i <= 16; ++i) {
+            double t0 = 10.1 + (double)(i - 1) * 0.1;
+            double now = 10.1 + (double)i * 0.1;
+            int frame = 266 + i, sub;
+            double a_end = 0.0, a_dur = 0.1, a_avail = 0.0;
+            for (sub = 1; sub <= 6; ++sub) {
+                double st = t0 + (double)sub * (0.1 / 6.0);
+                CHECK(rd_runtime_frame(r, st, ++rf) != 0, "knockdown sub-frame ok");
+                if (rd_runtime_poses(r, &ev.key, poses, 15)) {
+                    double uz = torso_up_z_from_poses(poses);
+                    double pz = poses[0].position[2] / rd_thug_runtime_asset.metres_per_unit;
+                    if (uz < min_up) min_up = uz;
+                    if (!knocked_down && pz < 15.0 && uz < 0.35) knocked_down = 1;
+                    else if (knocked_down && uz > max_up_after_down) max_up_after_down = uz;
+                }
+            }
+            rd_mp_begin_snapshot(&t, 101u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, frame, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            if (has_rd && rd_mp_slot_motion_timing(&t, 1u, &a_end, &a_dur, &a_avail))
+                rd_runtime_schedule_animation_motion_span(r, &b.key, &b.motion, a_end, a_dur, a_avail);
+            rd_mp_end_snapshot(&t, r, now);
+        }
+        CHECK(rd_runtime_poses(r, &ev.key, poses, 15) == 1 &&
+              rd_runtime_torso_origin(r, &ev.key, end_pel) == 1, "read knockdown end pose");
+        end_up = torso_up_z_from_poses(poses);
+        printf("  root_balance knockdown: min_up=%.2f max_up_after_down=%.2f end_up=%.2f end_z=%.1fu\n",
+            min_up, max_up_after_down, end_up, end_pel[2]);
+        CHECK(knocked_down == 1 && max_up_after_down < 0.35 && end_up < 0.30 && end_pel[2] < 14.0f,
+            "knocked-down death3 stays down instead of flipping back upright during active anim");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 2. Control: unobstructed standing death3 keeps upright wobble early (t=0.35s) so animations stay intact. */
+    {
+        rd_runtime *r = create_test_runtime(20.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, i;
+        uint32_t rf = 2u;
+        float org[3] = {0.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        rd_skin_pose poses[15];
+        double early_up = 0.0;
+
+        CHECK(r != NULL && rd_runtime_set_clip_fade(r, "male_thug", 266u, 293u, 1.9, 0.2) == 1,
+            "configured death3 control fade");
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_begin_snapshot(&t, 200u, 20.0);
+        rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 0, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 20.0);
+
+        rd_mp_begin_snapshot(&t, 201u, 20.1);
+        rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 266, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, mdx, 266),
+            "spawned control death3 actor");
+        rd_runtime_release_horizontal(r, &ev.key);
+        rd_runtime_release_vertical(r, &ev.key);
+        rd_mp_end_snapshot(&t, r, 20.1);
+
+        for (i = 1; i <= 4; ++i) {
+            double t0 = 20.1 + (double)(i - 1) * 0.1;
+            double now = 20.1 + (double)i * 0.1;
+            int frame = 266 + i, sub;
+            double a_end = 0.0, a_dur = 0.1, a_avail = 0.0;
+            for (sub = 1; sub <= 6; ++sub)
+                rd_runtime_frame(r, t0 + (double)sub * (0.1 / 6.0), ++rf);
+            rd_mp_begin_snapshot(&t, 201u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, frame, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            if (has_rd && rd_mp_slot_motion_timing(&t, 1u, &a_end, &a_dur, &a_avail))
+                rd_runtime_schedule_animation_motion_span(r, &b.key, &b.motion, a_end, a_dur, a_avail);
+            rd_mp_end_snapshot(&t, r, now);
+        }
+        CHECK(rd_runtime_poses(r, &ev.key, poses, 15) == 1, "read control death3 pose");
+        early_up = torso_up_z_from_poses(poses);
+        printf("  root_balance control death3 at t=0.4s: up_z=%.2f\n", early_up);
+        CHECK(early_up > 0.65, "unobstructed standing death3 retains normal upright animation balance");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    free(mdx[0].raw);
+    free(mdx[1].raw);
+    free(mdx[2].raw);
+    printf("ragdoll_mp_test: root-balance knockdown collapse checks passed\n");
+}
+
+static void test_thin_wall_birth_and_impact_no_straddle(void)
+{
+    const char *mnames[3] = {
+        "players/male_thug/head.mdx",
+        "players/male_thug/legs.mdx",
+        "players/male_thug/body.mdx"
+    };
+    test_mdx_t mdx[3];
+    uint32_t inv0[3] = {0u, 0u, 0u};
+    const double m = rd_thug_runtime_asset.metres_per_unit;
+    const double inv_m = 1.0 / m;
+    /* Exact 8u-thick static wall mirror of team_commotion Brush 154/152:
+     * x in [-256, 256], y in [14, 22], z in [0, 44]. */
+    const double wall_planes[24] = {
+        -1.0,  0.0,  0.0, 256.0 * m,
+         1.0,  0.0,  0.0, 256.0 * m,
+         0.0, -1.0,  0.0, -14.0 * m,
+         0.0,  1.0,  0.0,  22.0 * m,
+         0.0,  0.0, -1.0,   0.0,
+         0.0,  0.0,  1.0,  44.0 * m
+    };
+    static rd_convex wall_convex;
+
+    CHECK(load_mdx(mnames[0], &mdx[0]) && load_mdx(mnames[1], &mdx[1]) && load_mdx(mnames[2], &mdx[2]),
+        "loaded male_thug mdx for thin-wall straddle test");
+    CHECK(rd_brush_convex(wall_planes, 6, 1e-4, &wall_convex) == 1,
+        "built 8u-thick static wall convex");
+
+    /* 1. Birth flush against 8u thin wall (facing into wall at y=0, wall at y=[14,22]):
+     * no limb may spawn or get pinned on the far side (y > 16u). */
+    {
+        rd_runtime *r = create_test_runtime(10.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, step;
+        uint32_t rf = 2u;
+        float org[3] = {0.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 90.0f, 0.0f};
+        double max_body_y = -1e9;
+        float end_pel[3] = {0.0f, 0.0f, 0.0f};
+
+        CHECK(r != NULL && rd_runtime_add_convex(r, &wall_convex) == 1 &&
+              rd_runtime_prepare_world(r) == 1, "added 8u thin wall for birth test");
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_begin_snapshot(&t, 100u, 10.0);
+        rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 0, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 10.0);
+
+        rd_mp_begin_snapshot(&t, 101u, 10.1);
+        rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 231, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, mdx, 231),
+            "spawned flush thin-wall actor");
+        rd_runtime_release_horizontal(r, &ev.key);
+        rd_runtime_release_vertical(r, &ev.key);
+        rd_mp_end_snapshot(&t, r, 10.1);
+
+        for (step = 0; step <= 120; ++step) {
+            rd_skin_pose poses[15];
+            int bi;
+            if (step > 0)
+                CHECK(rd_runtime_frame(r, 10.1 + (double)step * (1.0 / 60.0), ++rf) != 0,
+                    "thin-wall birth step ok");
+            if (rd_runtime_poses(r, &ev.key, poses, 15)) {
+                for (bi = 0; bi < 15; ++bi) {
+                    double by = poses[bi].position[1] * inv_m;
+                    if (by > max_body_y) max_body_y = by;
+                }
+            }
+        }
+        CHECK(rd_runtime_torso_origin(r, &ev.key, end_pel) == 1, "read flush birth end pelvis");
+        printf("  thin_wall birth (8u wall y=[14,22]): max_body_y=%.1fu end_pel_z=%.1fu\n",
+            max_body_y, end_pel[2]);
+        CHECK(max_body_y < 16.5 && end_pel[2] < 16.0f,
+            "corpse spawned flush against 8u thin wall stays on near side and settles to floor");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 2. High-speed HMG slam straight into full-height 8u thin wall (y in [14,22], z in [0,128]):
+     * every body stays on the near side (y <= 16.5u) with zero tunneling or straddle. */
+    {
+        const double tall_planes[24] = {
+            -1.0,  0.0,  0.0, 256.0 * m,
+             1.0,  0.0,  0.0, 256.0 * m,
+             0.0, -1.0,  0.0, -14.0 * m,
+             0.0,  1.0,  0.0,  22.0 * m,
+             0.0,  0.0, -1.0,   0.0,
+             0.0,  0.0,  1.0, 128.0 * m
+        };
+        static rd_convex tall_wall_convex;
+        rd_runtime *r = create_test_runtime(20.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, step, worst_bi = -1;
+        uint32_t rf = 2u;
+        float org[3] = {0.0f, -16.0f, 24.0f}, ang[3] = {0.0f, -90.0f, 0.0f};
+        float sh_eye[3] = {0.0f, -200.0f, 46.0f}, sh_ang[3] = {0.0f, 90.0f, 0.0f};
+        float hit_pt[3] = {0.0f, -16.0f, 40.0f};
+        double max_body_y = -1e9, worst_z = 0.0;
+        float end_pel[3] = {0.0f, 0.0f, 0.0f};
+
+        CHECK(rd_brush_convex(tall_planes, 6, 1e-4, &tall_wall_convex) == 1 &&
+              r != NULL && rd_runtime_add_convex(r, &tall_wall_convex) == 1 &&
+              rd_runtime_prepare_world(r) == 1, "added full-height 8u thin wall for slam test");
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+        rd_mp_begin_snapshot(&t, 200u, 20.0);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 0, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 20.0);
+
+        rd_mp_record_muzzle_ex(&t, 1, sh_eye, sh_ang, 26 /* MZ_BARMACHINEGUN */, 0, 1, 0, 20.1);
+        rd_mp_queue_bullet_impact(&t, 2 /* TE_BLOOD */, hit_pt, NULL, 0, 50.0, 20.1);
+        rd_mp_flush_impacts(&t, r, 20.1);
+
+        rd_mp_begin_snapshot(&t, 201u, 20.1);
+        rd_mp_observe_entity(&t, r, 2u, 1, 32, 255, 1, 0, 294, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.impact_valid == 1u && ev.velocity[1] > 180.0f &&
+              spawn_from_binding(r, &b, &ev, mnames, mdx, 294),
+            "spawned high-speed HMG thin-wall slam actor");
+        rd_runtime_release_horizontal(r, &ev.key);
+        rd_runtime_release_vertical(r, &ev.key);
+        rd_mp_end_snapshot(&t, r, 20.1);
+
+        for (step = 0; step <= 150; ++step) {
+            rd_skin_pose poses[15];
+            int bi;
+            if (step > 0)
+                CHECK(rd_runtime_frame(r, 20.1 + (double)step * (1.0 / 60.0), ++rf) != 0,
+                    "thin-wall slam step ok");
+            if (rd_runtime_poses(r, &ev.key, poses, 15)) {
+                for (bi = 0; bi < 15; ++bi) {
+                    double by = poses[bi].position[1] * inv_m;
+                    if (by > max_body_y) {
+                        max_body_y = by;
+                        worst_bi = bi;
+                        worst_z = poses[bi].position[2] * inv_m;
+                    }
+                }
+            }
+        }
+        CHECK(rd_runtime_torso_origin(r, &ev.key, end_pel) == 1, "read slam end pelvis");
+        printf("  thin_wall HMG slam (8u wall y=[14,22] z=[0,128]): max_body_y=%.1fu (body=%d z=%.1fu) end_pel_z=%.1fu\n",
+            max_body_y, worst_bi, worst_z, end_pel[2]);
+        CHECK(max_body_y < 16.5 && end_pel[2] < 16.0f,
+            "corpse slammed into 8u thin wall stays on near side without straddling");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    free(mdx[0].raw);
+    free(mdx[1].raw);
+    free(mdx[2].raw);
+    printf("ragdoll_mp_test: 8u thin-wall birth and high-speed slam checks passed\n");
+}
+
 int main(void)
 {
     test_all_mp_models_and_clips();
@@ -5746,6 +6227,9 @@ int main(void)
     test_sv_fps_40_timing_and_velocity();
     test_phase2_mp_netem_and_backwards_fixes();
     test_death_anim_gravity_and_rooftop_fall();
+    test_shotgun_proxy_filter_and_away_invariant();
+    test_root_balance_collapse_no_flip_after_knockdown();
+    test_thin_wall_birth_and_impact_no_straddle();
 
     if (g_fails == 0) {
         printf("ragdoll_mp_test: ALL PASSED\n");

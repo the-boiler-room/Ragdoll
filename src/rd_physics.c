@@ -138,6 +138,7 @@ struct rd_physics_actor_s {
     double prev_pos[RD_SKIN_MAX_BODIES][3];
     unsigned int flinch_body;
     double flinch_until;
+    double root_balance;
     double quiet_time;
 #ifdef dIDESINGLE
     rd_convex_d torso_d[2];
@@ -816,7 +817,7 @@ static void brush_local_to_world(const rd_convex *shape,const rd_skin_pose *pose
  * normal inversion on thin walls/floors/moving doors by choosing the brush
  * plane from the side the body actually approached from! */
 static void repair_convex_contact(const rd_convex *shape,const rd_skin_pose *brush_prev,const rd_skin_pose *brush_cur,
-    dGeomID other,const double *other_prev_world,double fallback_r,double fallback_shaft,int convex_is_first,dContactGeom *contact)
+    dGeomID other,const double *other_prev_world,const double *parent_world,double fallback_r,double fallback_shaft,int convex_is_first,dContactGeom *contact)
 {
     const dReal *position,*rotation;
     double cur_world[3],prev_world[3],cur_local[3],prev_local[3],axis_world[3],axis_local[3];
@@ -825,6 +826,8 @@ static void repair_convex_contact(const rd_convex *shape,const rd_skin_pose *bru
     double best_prev_sd=-DBL_MAX,best_prev_sep=0,best_shallow_sep=DBL_MAX;
     const double *best_prev_plane=NULL,*best_shallow_plane=NULL;
     double best_prev_align=0,best_shallow_align=0;
+    const double *best_parent_plane=NULL;
+    double best_parent_sd=-DBL_MAX,best_parent_sep=0,best_parent_align=0;
     const double *chosen_plane=NULL;
     double chosen_sep=0,chosen_align=0;
     unsigned int i;
@@ -854,28 +857,50 @@ static void repair_convex_contact(const rd_convex *shape,const rd_skin_pose *bru
         memcpy(axis_local,axis_world,sizeof axis_local);
         memcpy(ode_out_local,ode_out_world,sizeof ode_out_local);
     }
-    for(i=0;i<shape->plane_count;++i){
-        const double *face=shape->planes+4*i;
-        double proj=dot(face,axis_local);
-        double ext=radius+0.5*shaft*fabs(proj);
-        double prev_sd=dot(face,prev_local)-face[3];
-        double cur_sd=dot(face,cur_local)-face[3];
-        double sep=ext-cur_sd;
-        if(prev_sd>=-0.005&&sep>0.0){
-            if(prev_sd>best_prev_sd){
-                best_prev_sd=prev_sd;
-                best_prev_sep=sep;
-                best_prev_plane=face;
-                best_prev_align=proj;
+    {
+        double parent_local[3]={0,0,0};
+        int use_parent=(!brush_cur&&parent_world!=NULL);
+        if(use_parent)world_to_brush_local(shape,NULL,parent_world,parent_local);
+        for(i=0;i<shape->plane_count;++i){
+            const double *face=shape->planes+4*i;
+            double proj=dot(face,axis_local);
+            double ext=radius+0.5*shaft*fabs(proj);
+            double prev_sd=dot(face,prev_local)-face[3];
+            double cur_sd=dot(face,cur_local)-face[3];
+            double sep=ext-cur_sd;
+            if(prev_sd>=-0.005&&sep>0.0){
+                if(prev_sd>best_prev_sd){
+                    best_prev_sd=prev_sd;
+                    best_prev_sep=sep;
+                    best_prev_plane=face;
+                    best_prev_align=proj;
+                }
+            }
+            if(use_parent&&sep>0.0){
+                double par_sd=dot(face,parent_local)-face[3];
+                if(par_sd>best_parent_sd){
+                    best_parent_sd=par_sd;
+                    best_parent_sep=sep;
+                    best_parent_plane=face;
+                    best_parent_align=proj;
+                }
+            }
+            if(sep>0.0&&sep<best_shallow_sep){
+                best_shallow_sep=sep;
+                best_shallow_plane=face;
+                best_shallow_align=proj;
             }
         }
-        if(sep>0.0&&sep<best_shallow_sep){
-            best_shallow_sep=sep;
-            best_shallow_plane=face;
-            best_shallow_align=proj;
-        }
     }
-    if(best_prev_plane&&best_prev_sd>=-0.005){
+    /* If a child limb is already inside/past a thin static wall while its parent bone is
+     * cleanly outside on the near face, always push the limb back toward the parent's side
+     * rather than ejecting it out the far side of the wall! */
+    if(best_parent_plane&&best_parent_sd>0.002&&
+       (!best_prev_plane||dot(best_prev_plane,best_parent_plane)<-0.5)){
+        chosen_plane=best_parent_plane;
+        chosen_sep=best_parent_sep;
+        chosen_align=best_parent_align;
+    }else if(best_prev_plane&&best_prev_sd>=-0.005){
         chosen_plane=best_prev_plane;
         chosen_sep=best_prev_sep;
         chosen_align=best_prev_align;
@@ -903,10 +928,11 @@ static void repair_convex_contact(const rd_convex *shape,const rd_skin_pose *bru
     }
 }
 
-static void dynamic_geom_prev_info(dGeomID geom,const double **out_prev,double *out_r,double *out_shaft)
+static void dynamic_geom_prev_info(dGeomID geom,const double **out_prev,int *out_has_parent,double out_parent[3],double *out_r,double *out_shaft)
 {
     dBodyID body=dGeomGetBody(geom);
     *out_prev=NULL;*out_r=0.0;*out_shaft=0.0;
+    if(out_has_parent)*out_has_parent=0;
     if(!body||dBodyIsKinematic(body))return;
     {
         rd_physics_actor *actor=(rd_physics_actor *)dBodyGetData(body);
@@ -916,6 +942,16 @@ static void dynamic_geom_prev_info(dGeomID geom,const double **out_prev,double *
             *out_prev=actor->prev_pos[idx-1];
             *out_r=b->collider.radius?b->collider.radius:b->radius;
             *out_shaft=b->collider.radius?b->collider.shaft_length:b->shaft_length;
+            if(out_has_parent&&out_parent&&idx>1u){
+                int pi=b->parent;
+                if(pi>=0&&actor->geoms[pi]){
+                    rd_copy_dvec3(out_parent,dGeomGetPosition(actor->geoms[pi]));
+                    *out_has_parent=1;
+                }else if(actor->geoms[0]){
+                    rd_copy_dvec3(out_parent,dGeomGetPosition(actor->geoms[0]));
+                    *out_has_parent=1;
+                }
+            }
             return;
         }
     }
@@ -974,28 +1010,28 @@ static void near_callback(void *data,dGeomID first,dGeomID second)
         if(!gb1&&cls1==dConvexClass&&(cls2==dCapsuleClass||cls2==dConvexClass)){
             unsigned int shape=(unsigned int)(uintptr_t)dGeomGetData(first);
             if(shape&&shape<=world->static_serial){
-                const double *prev=NULL;double r=0,sh=0;
-                dynamic_geom_prev_info(second,&prev,&r,&sh);
+                const double *prev=NULL;double r=0,sh=0,ppos[3]={0,0,0};int has_p=0;
+                dynamic_geom_prev_info(second,&prev,&has_p,ppos,&r,&sh);
                 for(i=0;i<count;++i)
-                    repair_convex_contact(world->static_shapes[shape-1],NULL,NULL,second,prev,r,sh,1,&contacts[i].geom);
+                    repair_convex_contact(world->static_shapes[shape-1],NULL,NULL,second,prev,has_p?ppos:NULL,r,sh,1,&contacts[i].geom);
             }
         }else if(gb1&&dBodyIsKinematic(gb1)&&cls1==dConvexClass&&(cls2==dCapsuleClass||cls2==dConvexClass)){
             unsigned int si=0;
             const rd_physics_mover *m=find_mover_for_geom(world,first,&si);
             if(m&&m->shapes&&si<m->count){
-                const double *prev=NULL;double r=0,sh=0;
-                dynamic_geom_prev_info(second,&prev,&r,&sh);
+                const double *prev=NULL;double r=0,sh=0,ppos[3]={0,0,0};int has_p=0;
+                dynamic_geom_prev_info(second,&prev,&has_p,ppos,&r,&sh);
                 for(i=0;i<count;++i)
-                    repair_convex_contact(m->shapes+si,&m->prev_pose,&m->prev_pose,second,prev,r,sh,1,&contacts[i].geom);
+                    repair_convex_contact(m->shapes+si,&m->prev_pose,&m->prev_pose,second,prev,NULL,r,sh,1,&contacts[i].geom);
             }
         }else if(gb2&&dBodyIsKinematic(gb2)&&cls2==dConvexClass&&(cls1==dCapsuleClass||cls1==dConvexClass)){
             unsigned int si=0;
             const rd_physics_mover *m=find_mover_for_geom(world,second,&si);
             if(m&&m->shapes&&si<m->count){
-                const double *prev=NULL;double r=0,sh=0;
-                dynamic_geom_prev_info(first,&prev,&r,&sh);
+                const double *prev=NULL;double r=0,sh=0,ppos[3]={0,0,0};int has_p=0;
+                dynamic_geom_prev_info(first,&prev,&has_p,ppos,&r,&sh);
                 for(i=0;i<count;++i)
-                    repair_convex_contact(m->shapes+si,&m->prev_pose,&m->prev_pose,first,prev,r,sh,0,&contacts[i].geom);
+                    repair_convex_contact(m->shapes+si,&m->prev_pose,&m->prev_pose,first,prev,NULL,r,sh,0,&contacts[i].geom);
             }
         }
     }
@@ -1470,6 +1506,9 @@ static double projected_inertia(const dMass *mass,const double *frame,const doub
     value+=mass->mass*(dot(anchor,anchor)-dot(anchor,direction)*dot(anchor,direction));
     return value;
 }
+static int unstraddle_actor_static_walls(rd_physics_world *world,rd_physics_actor *actor,int is_birth,
+    unsigned char has_plane[RD_SKIN_MAX_BODIES],double plane_n[RD_SKIN_MAX_BODIES][3],double plane_d[RD_SKIN_MAX_BODIES]);
+
 rd_physics_actor *rd_physics_add_actor_at_age(rd_physics_world *world,const rd_physics_rig *rig,
     const rd_physics_initial *initial,const rd_physics_track *track,double age)
 {
@@ -1501,6 +1540,7 @@ rd_physics_actor *rd_physics_add_actor_at_age(rd_physics_world *world,const rd_p
     if(slot==RD_PHYSICS_MAX_ACTORS) return 0;
     actor=(rd_physics_actor *)calloc(1,sizeof *actor); if(!actor) return 0;
     rd_physics_tuning_defaults(&actor->tuning);rd_physics_tuning_defaults(&actor->gravity);actor->gravity_last=1;
+    actor->root_balance=1.0;
     actor->owner=world;actor->rig=*rig; actor->track=*track;actor->age=age;world->actors[slot]=actor;
     /* Guard against older un-regenerated Frosty 9-body rigs with +-145 deg twig arm cones. */
     if(actor->rig.body_count==9&&actor->rig.bodies[3].joint.twist_max>2.4){
@@ -1618,6 +1658,12 @@ rd_physics_actor *rd_physics_add_actor_at_age(rd_physics_world *world,const rd_p
             }
         }
     }
+    if(rig->body_count>=6&&world->static_count){
+        if(world->static_dirty||!world->static_nodes)rd_physics_prepare(world);
+        unstraddle_actor_static_walls(world,actor,1,NULL,NULL,NULL);
+    }
+    for(i=0;i<rig->body_count;++i)if(actor->geoms[i])
+        rd_copy_dvec3(actor->prev_pos[i],dGeomGetPosition(actor->geoms[i]));
     return actor;
 }
 uint32_t rd_physics_body_mask(const rd_physics_actor *actor)
@@ -2087,20 +2133,51 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
             cap*=flinch_scale;
         }
     }else{
-        double qb[4];
+        double qb[4],tilt_err,launch_scale=1.0,eff_bal;
         rotation_error(rd_dquat(dBodyGetQuaternion(a->bodies[0]),qb),reference_rotation(a,0),error);
         velocity=reference_angular_delta(a,0);
         for(j=0;j<a->rig.body_count;++j)if(a->bodies[j])total+=a->rig.bodies[j].mass;
         cap=total*length(w->config.gravity)*.5*a->tuning.effort*strength;
+        /* Monotonic root-balance collapse: once a knockdown/contact tips the pelvis
+         * past 38..68 deg from the authored pose, yield the world-space righting hand
+         * permanently so fallen corpses never flip back over while internal limbs keep
+         * finishing the death pose naturally. Normal running deaths (<35 deg) stay full. */
+        tilt_err=length(error);
+        if(tilt_err>0.6632251157578453){
+            double u=(tilt_err-0.6632251157578453)/(1.1868238913561442-0.6632251157578453);
+            double target_bal;
+            if(u>1.0)u=1.0;
+            target_bal=1.0-u*u*(3.0-2.0*u);
+            if(target_bal<1e-4)target_bal=0.0;
+            if(target_bal<a->root_balance)a->root_balance=target_bal;
+        }
+        /* High-impact free-horizontal launches (shotgun/HMG/blasts > ~345 u/s, above normal
+         * 300 u/s running speed) also soften world-space upright stiffness so blasted bodies
+         * pitch naturally instead of snapping upright in mid-air. */
+        if(a->free_horizontal){
+            double v0[3],vh;
+            rd_copy_dvec3(v0,dBodyGetLinearVel(a->bodies[0]));
+            vh=hypot(v0[0],v0[1]);
+            if(vh>8.8){
+                double lu=(vh-8.8)/(15.0-8.8);
+                if(lu>1.0)lu=1.0;
+                launch_scale=1.0-0.80*lu;
+            }
+        }
+        eff_bal=a->root_balance*launch_scale;
+        if(eff_bal<1e-4)eff_bal=0.0;
+        cap*=eff_bal;
     }
     if(!finite_value(cap))return 0;
     a->muscle_cap[i]=cap;memset(a->muscle_feedback+i,0,sizeof(dJointFeedback));
     for(j=0;j<3;++j){
         double inertia=a->drive_inertia[i][j];
         double k=inertia*omega*omega*a->tuning.tension[0]*a->tuning.tension[region];
-        double d=2*inertia*omega*a->tuning.damping,denominator=d+dt*k;
+        double d=2*inertia*omega*a->tuning.damping,denominator;
         double maximum=1,limit=cap/sqrt(3.0);
         int group=(int)j*dParamGroup;double local_axis[3]={0,0,0};local_axis[j]=1;
+        if(!i){k*=a->root_balance;d*=a->root_balance;}
+        denominator=d+dt*k;
         if(i){unsigned int axis_index;maximum=0;
             for(axis_index=0;axis_index<3;++axis_index)if(b->joint.motor_effort[axis_index]>maximum)maximum=b->joint.motor_effort[axis_index];
             limit*=maximum>0?b->joint.motor_effort[j]/maximum:0;}
@@ -2123,6 +2200,7 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
 #endif
     }
     if(!i){
+        double linear_cap=total*length(w->config.gravity)*.5*a->tuning.effort*strength;
         dMass mass;dBodyGetMass(a->bodies[0],&mass);
         if(!a->root_linear){a->root_linear=dJointCreateLMotor(w->world,0);
             if(!a->root_linear)return -1;
@@ -2153,7 +2231,7 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
              * must not drop its horizontal motion or jump trajectory.
              * Explicit gravity/pop overrides release vertical drive. */
             int axis_free=(j==2)?a->free_vertical:a->free_horizontal;
-            double limit=denominator>0&&!axis_free?cap*8/sqrt(3.0):0;
+            double limit=denominator>0&&!axis_free?linear_cap*8/sqrt(3.0):0;
             if(!finite_value(denominator)||!finite_value(limit))return 0;
             dJointSetLMotorParam(a->root_linear,group+dParamFMax,limit);
             if(denominator>0&&strength>0){
@@ -3120,6 +3198,170 @@ static int swept_ccd_body(const rd_physics_world *world,dBodyID body,dGeomID geo
     return pinched;
 }
 
+static int point_inside_static_bvh(const rd_physics_world *world,unsigned int node_idx,
+    const double pt[3],double pad)
+{
+    const rd_static_node *node=world->static_nodes+node_idx;
+    double b[6];
+    unsigned int ax,i,k;
+    for(ax=0u;ax<3u;++ax){b[2u*ax]=pt[ax]-pad;b[2u*ax+1u]=pt[ax]+pad;}
+    if(!bounds_overlap(node->bounds,b))return 0;
+    if(node->count){
+        for(i=node->first;i<node->first+node->count;++i){
+            unsigned int sid;
+            const rd_convex *shape;
+            double loc[3];
+            int inside=1;
+            if(!bounds_overlap(world->static_entries[i].bounds,b))continue;
+            sid=(unsigned int)(uintptr_t)dGeomGetData(world->static_entries[i].geom);
+            if(!sid||sid>world->static_serial)continue;
+            shape=world->static_shapes[sid-1u];
+            world_to_brush_local(shape,NULL,pt,loc);
+            for(k=0u;k<shape->plane_count;++k){
+                const double *face=shape->planes+4u*k;
+                if(dot(face,loc)-face[3]>pad){inside=0;break;}
+            }
+            if(inside)return 1;
+        }
+        return 0;
+    }
+    return point_inside_static_bvh(world,node->left,pt,pad)||
+        point_inside_static_bvh(world,node->right,pt,pad);
+}
+
+static int static_bvh_find_straddle(const rd_physics_world *world,unsigned int node_idx,
+    const double seg_bounds[6],const double p_world[3],const double c_world[3],
+    double c_radius,double c_shaft,const double c_axis_w[3],
+    double out_n[3],double *io_best_need)
+{
+    const rd_static_node *node=world->static_nodes+node_idx;
+    int hit=0;
+    if(!bounds_overlap(node->bounds,seg_bounds))return 0;
+    if(node->count){
+        unsigned int i,k;
+        for(i=node->first;i<node->first+node->count;++i){
+            unsigned int sid;
+            const rd_convex *shape;
+            double pl[3],cl[3],max_p=-DBL_MAX,t_enter=0.0,t_exit=1.0;
+            int enter_k=-1,miss=0;
+            if(!bounds_overlap(world->static_entries[i].bounds,seg_bounds))continue;
+            sid=(unsigned int)(uintptr_t)dGeomGetData(world->static_entries[i].geom);
+            if(!sid||sid>world->static_serial)continue;
+            shape=world->static_shapes[sid-1u];
+            world_to_brush_local(shape,NULL,p_world,pl);
+            world_to_brush_local(shape,NULL,c_world,cl);
+            for(k=0u;k<shape->plane_count;++k){
+                const double *face=shape->planes+4u*k;
+                double sdp=dot(face,pl)-face[3];
+                double sdc=dot(face,cl)-face[3];
+                if(sdp>max_p)max_p=sdp;
+                if(sdp>0.0&&sdc>0.0){miss=1;break;}
+                if(sdp>0.0&&sdc<=0.0){
+                    double t=sdp/(sdp-sdc);
+                    if(t>t_enter){t_enter=t;enter_k=(int)k;}
+                }else if(sdp<=0.0&&sdc>0.0){
+                    double t=sdp/(sdp-sdc);
+                    if(t<t_exit)t_exit=t;
+                }
+            }
+            if(miss||max_p<=0.002||enter_k<0||t_enter>t_exit)continue;
+            {
+                const double *face=shape->planes+4u*(unsigned int)enter_k;
+                double ext=c_radius+0.5*c_shaft*fabs(dot(face,c_axis_w));
+                double sdc_e=dot(face,cl)-face[3];
+                double need=(ext+0.002)-sdc_e;
+                if(need>0.004&&need<=0.65&&need>*io_best_need){
+                    *io_best_need=need;
+                    memcpy(out_n,face,3*sizeof(double));
+                    hit=1;
+                }
+            }
+        }
+        return hit;
+    }
+    if(static_bvh_find_straddle(world,node->left,seg_bounds,p_world,c_world,c_radius,c_shaft,c_axis_w,out_n,io_best_need))
+        hit=1;
+    if(static_bvh_find_straddle(world,node->right,seg_bounds,p_world,c_world,c_radius,c_shaft,c_axis_w,out_n,io_best_need))
+        hit=1;
+    return hit;
+}
+
+/* Prevent limbs from spawning or staying pinned across thin static walls/railings (8-16u).
+ * Tests adjacent parent->child bone segments so legitimate ledge draping is unaffected. */
+static int unstraddle_actor_static_walls(rd_physics_world *world,rd_physics_actor *actor,int is_birth,
+    unsigned char has_plane[RD_SKIN_MAX_BODIES],double plane_n[RD_SKIN_MAX_BODIES][3],double plane_d[RD_SKIN_MAX_BODIES])
+{
+    unsigned int pass,max_passes=is_birth?3u:2u,i,ax,n;
+    int any_shifted=0;
+    if(!world||!actor||actor->frozen||actor->rig.body_count<6u||!world->static_count||!world->static_nodes)
+        return 0;
+    n=actor->rig.body_count;
+    for(pass=0u;pass<max_passes;++pass){
+        int pass_shifted=0;
+        for(i=1u;i<n;++i){
+            const rd_physics_body *b=actor->rig.bodies+i;
+            int pi=b->parent;
+            double pw[3],cw[3],axis_w[3],seg_b[6],out_n[3]={0,0,0},need=0.0,rad,sh;
+            const dReal *grot;
+            if(pi<0||!actor->bodies[i]||!actor->geoms[i]||!actor->bodies[pi]||!actor->geoms[pi])continue;
+            if(!is_birth&&!dBodyIsEnabled(actor->bodies[i])&&!dBodyIsEnabled(actor->bodies[pi]))continue;
+            rad=b->collider.radius?b->collider.radius:b->radius;
+            sh=b->collider.radius?b->collider.shaft_length:b->shaft_length;
+            rd_copy_dvec3(pw,dGeomGetPosition(actor->geoms[pi]));
+            rd_copy_dvec3(cw,dGeomGetPosition(actor->geoms[i]));
+            grot=dGeomGetRotation(actor->geoms[i]);
+            for(ax=0u;ax<3u;++ax){
+                double lo=pw[ax]<cw[ax]?pw[ax]:cw[ax];
+                double hi=pw[ax]>cw[ax]?pw[ax]:cw[ax];
+                axis_w[ax]=(double)grot[4u*ax+2u];
+                seg_b[2u*ax]=lo-0.01;
+                seg_b[2u*ax+1u]=hi+0.01;
+            }
+            if(!static_bvh_find_straddle(world,0u,seg_b,pw,cw,rad,sh,axis_w,out_n,&need))continue;
+            if(is_birth&&actor->bodies[0]){
+                double shift=need>0.35?0.35:need;
+                double p0[3],p0_try[3];
+                rd_copy_dvec3(p0,dBodyGetPosition(actor->bodies[0]));
+                for(ax=0u;ax<3u;++ax)p0_try[ax]=p0[ax]+shift*out_n[ax];
+                if(valid_vector(p0_try)&&!point_inside_static_bvh(world,0u,p0_try,0.06)){
+                    unsigned int bi;
+                    for(bi=0u;bi<n;++bi)if(actor->bodies[bi]){
+                        double bp[3];
+                        rd_copy_dvec3(bp,dBodyGetPosition(actor->bodies[bi]));
+                        for(ax=0u;ax<3u;++ax)bp[ax]+=shift*out_n[ax];
+                        if(valid_vector(bp))dBodySetPosition(actor->bodies[bi],bp[0],bp[1],bp[2]);
+                    }
+                    any_shifted=1;pass_shifted=1;
+                    continue;
+                }
+            }
+            {
+                double bp[3],v[3],vn;
+                rd_copy_dvec3(bp,dBodyGetPosition(actor->bodies[i]));
+                for(ax=0u;ax<3u;++ax)bp[ax]+=need*out_n[ax];
+                if(!valid_vector(bp))continue;
+                dBodySetPosition(actor->bodies[i],bp[0],bp[1],bp[2]);
+                if(!is_birth){
+                    rd_copy_dvec3(v,dBodyGetLinearVel(actor->bodies[i]));
+                    vn=dot(v,out_n);
+                    if(vn<0.0){
+                        for(ax=0u;ax<3u;++ax)v[ax]-=vn*out_n[ax];
+                        if(valid_vector(v))dBodySetLinearVel(actor->bodies[i],v[0],v[1],v[2]);
+                    }
+                    if(has_plane&&plane_n&&plane_d){
+                        has_plane[i]=1;
+                        memcpy(plane_n[i],out_n,3*sizeof(double));
+                        plane_d[i]=dot(out_n,bp);
+                    }
+                }
+                any_shifted=1;pass_shifted=1;
+            }
+        }
+        if(!pass_shifted)break;
+    }
+    return any_shifted;
+}
+
 /* Exact O(N) top-down tree anchor re-closure with uniform barrier-plane clearance.
  * Because the articulated ragdoll is a strict tree rooted at body 0 (pelvis), a single
  * top-down FK pass closes all 14 ball-joint anchors to 0.000u regardless of 40:1 mass
@@ -3141,11 +3383,17 @@ static void close_actor_anchors_after_ccd(const rd_physics_world *world,rd_physi
         rd_copy_dquat(q[i],dBodyGetQuaternion(actor->bodies[i]));
         inv_m[i]=(actor->rig.bodies[i].mass>1e-6)?(1.0/actor->rig.bodies[i].mass):0.0;
     }
-    /* Detect opposing barrier planes (e.g. closing doors) so we never oscillate between them. */
+    /* Detect true inward opposing pinch (closing doors or narrow corridor walls facing
+     * inward toward each other), WITHOUT falsely treating outward-facing opposite sides
+     * of a single thin static wall as a pinch! */
     for(i=0u;i<n&&!opposing;++i){
         if(!has_plane[i])continue;
         for(j=i+1u;j<n;++j){
-            if(has_plane[j]&&dot(plane_n[i],plane_n[j])<-0.5){opposing=1;break;}
+            if(has_plane[j]&&dot(plane_n[i],plane_n[j])<-0.5){
+                double sep[3];
+                for(ax=0u;ax<3u;++ax)sep[ax]=pos[i][ax]-pos[j][ax];
+                if(actor->mover_seen||dot(sep,plane_n[i])<=0.0){opposing=1;break;}
+            }
         }
     }
     /* Step 1: Exact top-down FK anchor closure (root = body 0). Every anchor gap -> 0.000u. */
@@ -3594,22 +3842,30 @@ int rd_physics_tick_owned(rd_physics_world *world,rd_physics_retire_fn retire,vo
                 /* 1. Enforce joint limit cones first. */
                 enforce_joint_limits_post_step(world,actor);
                 /* 2. Run swept CCD against static BVH and movers. */
-                for(i=0;i<actor->rig.body_count;++i)if(actor->bodies[i]&&actor->geoms[i]){
-                    const rd_physics_body *b=actor->rig.bodies+i;
-                    double rad=b->collider.radius?b->collider.radius:b->radius;
-                    double sh=b->collider.radius?b->collider.shaft_length:b->shaft_length;
-                    int shifted_i=0;
-                    double pn_i[3]={0,0,0},pd_i=0.0;
-                    if(actor->body_crushed[i])any_crushed=1;
-                    if(swept_ccd_body(world,actor->bodies[i],actor->geoms[i],actor->prev_pos[i],rad,sh,
-                        (any_crushed||actor->crush_cooldown>0u),&has_mn,mn,&shifted_i,pn_i,&pd_i))
-                        any_crushed=1;
-                    if(shifted_i){
-                        any_ccd_shifted=1;
-                        has_plane[i]=1;
-                        memcpy(plane_n[i],pn_i,sizeof pn_i);
-                        plane_d[i]=pd_i;
+                {
+                    int any_static_contact=0;
+                    for(i=0;i<actor->rig.body_count;++i)if(actor->bodies[i]&&actor->geoms[i]){
+                        const rd_physics_body *b=actor->rig.bodies+i;
+                        double rad=b->collider.radius?b->collider.radius:b->radius;
+                        double sh=b->collider.radius?b->collider.shaft_length:b->shaft_length;
+                        int shifted_i=0;
+                        double pn_i[3]={0,0,0},pd_i=0.0;
+                        if(actor->body_contact_count[i]>0u)any_static_contact=1;
+                        if(actor->body_crushed[i])any_crushed=1;
+                        if(swept_ccd_body(world,actor->bodies[i],actor->geoms[i],actor->prev_pos[i],rad,sh,
+                            (any_crushed||actor->crush_cooldown>0u),&has_mn,mn,&shifted_i,pn_i,&pd_i))
+                            any_crushed=1;
+                        if(shifted_i){
+                            any_ccd_shifted=1;
+                            has_plane[i]=1;
+                            memcpy(plane_n[i],pn_i,sizeof pn_i);
+                            plane_d[i]=pd_i;
+                        }
                     }
+                    /* 2b. Rescue any limb that crossed through a thin static wall/railing. */
+                    if(!any_crushed&&(any_ccd_shifted||any_static_contact)&&
+                       unstraddle_actor_static_walls(world,actor,0,has_plane,plane_n,plane_d))
+                        any_ccd_shifted=1;
                 }
                 /* 3. If swept CCD shifted any body OR an impact stretched any ball joint past
                  * 0.728u (0.87u during active PD tracking), close connected anchors top-down
