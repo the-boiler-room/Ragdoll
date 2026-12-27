@@ -2703,7 +2703,11 @@ int rd_mp_bullet_impact_ex(rd_mp_tracker *t, rd_runtime *r, int te_type, const f
         return 0;
     memset(&best_geom, 0, sizeof best_geom);
 
-    victim_hint = find_live_hit_slot(t, pos, now);
+    /* Only exclude the nearest live player as victim_hint for flesh impacts (TE_BLOOD=2, TE_BLOOD_POOL=43,
+     * or directionless blood hits). For wall/floor bullet impacts (TE_GUNSHOT/TE_GUNSHOT_VISIBLE/TE_SHOTGUN/
+     * TE_BLUEHYPERBLASTER), a player standing right over a fallen corpse shooting it IS the closest live slot
+     * to the floor impact point and must NEVER exclude their own muzzle! */
+    victim_hint = (te_type == 2 || te_type == 43 || !has_dir) ? find_live_hit_slot(t, pos, now) : -1;
     best_muzzle = (rd_mp_muzzle *)match_muzzle_for_impact_ex(t, pos,
         (has_dir && dir && te_type != 52) ? dir : NULL,
         packet_seq, has_packet_seq, now, victim_hint);

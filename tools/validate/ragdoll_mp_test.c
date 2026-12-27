@@ -1914,6 +1914,135 @@ static void test_client_corpse_bullet_dismember(void)
     rd_runtime_destroy(r);
 }
 
+static void test_corpse_close_range_and_xmas_dismember(void)
+{
+    const char *mnames[3] = {"players/male_thug/head.mdx", "players/male_thug/legs.mdx", "players/male_thug/body.mdx"};
+    test_mdx_t mdx[3];
+    uint32_t inv3[3] = {0, 0, 0};
+    rd_runtime *r = create_test_runtime(260.0);
+    rd_mp_tracker t;
+    rd_scene_binding b, b_live;
+    rd_death_event ev, ev_live;
+    rd_corpse_geometry geom;
+    int has_rd = 0, gib_total = 0, rframe = 1, step;
+    float corpse_org[3] = {100.0f, 0.0f, 24.0f}, corpse_ang[3] = {0.0f, 180.0f, 0.0f};
+    float live_org[3] = {82.0f, 0.0f, 24.0f}, live_ang[3] = {0.0f, 0.0f, 0.0f};
+    float eye[3] = {82.0f, 0.0f, 44.0f};
+    float up_dir[3] = {0.0f, 0.0f, 1.0f};
+    float arm_mid[3] = {0}, head_mid[3] = {0};
+    uint32_t before_mask, after_arm_mask, after_head_mask, k;
+    int found_arm = 0, found_head = 0, gib_after_arm = 0;
+
+    CHECK(load_mdx(mnames[0], &mdx[0]) && load_mdx(mnames[1], &mdx[1]) && load_mdx(mnames[2], &mdx[2]),
+        "loaded male_thug MDX for close-range/xmas corpse dismember test");
+
+    rd_mp_tracker_init(&t, 1u);
+    rd_mp_tracker_set_weapon_kick(&t, test_weapon_kick_callback, NULL);
+    rd_mp_tracker_set_gib_fn(&t, test_gib_counter_cb, &gib_total);
+    rd_mp_tracker_set_client_dismember(&t, 1);
+
+    /* Observe BOTH a live shooter standing 18u from the corpse AND the corpse itself */
+    rd_mp_begin_snapshot(&t, 1u, 260.0);
+    rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 0, live_org, live_org[2], live_ang, 0.0f,
+        inv3, mnames, &b_live, &ev_live, &has_rd);
+    rd_mp_observe_entity(&t, r, 10u, 0, 32, 255, 1, 0, 231, corpse_org, corpse_org[2], corpse_ang, 0.0f,
+        inv3, mnames, &b, &ev, &has_rd);
+    CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, mdx, 231), "spawned close-range corpse on slot 10");
+    rd_mp_end_snapshot(&t, r, 260.0);
+
+    for (step = 1; step <= 60; ++step)
+        rd_runtime_frame(r, 260.0 + step * (1.0 / 120.0), (uint32_t)++rframe);
+
+    before_mask = rd_runtime_body_mask(r, &b.key);
+    CHECK(rd_runtime_corpse_geometry(r, &b.key, &geom), "got settled close-range corpse geometry");
+    for (k = 0u; k < geom.count; ++k) {
+        if (!found_arm && geom.capsules[k].part == 2u && geom.capsules[k].subobject >= 1u && geom.capsules[k].subobject <= 6u) {
+            arm_mid[0] = 0.5f * (geom.capsules[k].first[0] + geom.capsules[k].last[0]);
+            arm_mid[1] = 0.5f * (geom.capsules[k].first[1] + geom.capsules[k].last[1]);
+            arm_mid[2] = 0.5f * (geom.capsules[k].first[2] + geom.capsules[k].last[2]);
+            found_arm = 1;
+        }
+        if (!found_head && geom.capsules[k].part == 0u) {
+            head_mid[0] = 0.5f * (geom.capsules[k].first[0] + geom.capsules[k].last[0]);
+            head_mid[1] = 0.5f * (geom.capsules[k].first[1] + geom.capsules[k].last[1]);
+            head_mid[2] = 0.5f * (geom.capsules[k].first[2] + geom.capsules[k].last[2]);
+            found_head = 1;
+        }
+    }
+    CHECK(found_arm == 1 && found_head == 1, "found arm and head capsules on settled corpse");
+
+    /* Stand right beside the corpse (<= 24u) and shoot downward through non-solid corpse into floor with TE_GUNSHOT */
+    {
+        float dx = arm_mid[0] - eye[0], dy = arm_mid[1] - eye[1], dz = arm_mid[2] - eye[2];
+        float len = sqrtf(dx * dx + dy * dy + dz * dz);
+        float horiz = sqrtf(dx * dx + dy * dy);
+        float down_ang[3] = {
+            (float)(-atan2((double)dz, (double)(horiz > 1e-3f ? horiz : 1e-3f)) * (180.0 / 3.14159265358979323846)),
+            (float)(atan2((double)dy, (double)dx) * (180.0 / 3.14159265358979323846)),
+            0.0f
+        };
+        float floor_pos[3] = {
+            arm_mid[0] + (len > 1e-3f ? (dx / len) * 10.0f : 0.0f),
+            arm_mid[1] + (len > 1e-3f ? (dy / len) * 10.0f : 0.0f),
+            arm_mid[2] + (len > 1e-3f ? (dz / len) * 10.0f : 0.0f)
+        };
+        int shot;
+        for (shot = 0; shot < 2; ++shot) {
+            double tnow = 260.6 + shot * 0.05;
+            rd_mp_record_muzzle_ex(&t, 1, eye, down_ang, 1 /* MZ_MACHINEGUN */, 0, 1, 0, tnow);
+            rd_mp_refresh_muzzle_origin(&t, 1, eye);
+            rd_mp_queue_bullet_impact(&t, 1 /* TE_GUNSHOT */, floor_pos, up_dir, 1, 18.0, tnow);
+            CHECK(rd_mp_flush_impacts(&t, r, tnow) >= 1,
+                "close-range TE_GUNSHOT downward shot hits corpse without self-excluding shooter muzzle");
+        }
+    }
+
+    after_arm_mask = rd_runtime_body_mask(r, &b.key);
+    gib_after_arm = gib_total;
+    CHECK(after_arm_mask != 0u && after_arm_mask < before_mask,
+        "close-range TE_GUNSHOT dismembers arm from ODE while keeping torso");
+    CHECK(t.slots[10].client_invisible[2] != 0u && gib_after_arm > 0,
+        "close-range TE_GUNSHOT updates client_invisible[2] and spawns gibs");
+
+    /* Shoot downward through head into floor with Xmas TE_BLUEHYPERBLASTER (29) from <= 24u away */
+    {
+        float dx = head_mid[0] - eye[0], dy = head_mid[1] - eye[1], dz = head_mid[2] - eye[2];
+        float len = sqrtf(dx * dx + dy * dy + dz * dz);
+        float horiz = sqrtf(dx * dx + dy * dy);
+        float down_ang[3] = {
+            (float)(-atan2((double)dz, (double)(horiz > 1e-3f ? horiz : 1e-3f)) * (180.0 / 3.14159265358979323846)),
+            (float)(atan2((double)dy, (double)dx) * (180.0 / 3.14159265358979323846)),
+            0.0f
+        };
+        float floor_pos[3] = {
+            head_mid[0] + (len > 1e-3f ? (dx / len) * 10.0f : 0.0f),
+            head_mid[1] + (len > 1e-3f ? (dy / len) * 10.0f : 0.0f),
+            head_mid[2] + (len > 1e-3f ? (dz / len) * 10.0f : 0.0f)
+        };
+        int shot;
+        for (shot = 0; shot < 2; ++shot) {
+            double tnow = 260.75 + shot * 0.05;
+            rd_mp_record_muzzle_ex(&t, 1, eye, down_ang, 1 /* MZ_MACHINEGUN */, 0, 1, 0, tnow);
+            rd_mp_refresh_muzzle_origin(&t, 1, eye);
+            rd_mp_queue_bullet_impact(&t, 29 /* TE_BLUEHYPERBLASTER */, floor_pos, up_dir, 1, 18.0, tnow);
+            CHECK(rd_mp_flush_impacts(&t, r, tnow) >= 1,
+                "close-range Xmas TE_BLUEHYPERBLASTER downward shot hits corpse head");
+        }
+    }
+
+    after_head_mask = rd_runtime_body_mask(r, &b.key);
+    CHECK(after_head_mask != 0u && after_head_mask < after_arm_mask,
+        "close-range Xmas TE_BLUEHYPERBLASTER decapitates head from ODE");
+    CHECK(t.slots[10].client_invisible[0] != 0u && gib_total > gib_after_arm,
+        "close-range Xmas TE_BLUEHYPERBLASTER updates client_invisible[0] and spawns head gibs");
+
+    free(mdx[0].raw);
+    free(mdx[1].raw);
+    free(mdx[2].raw);
+    rd_mp_tracker_destroy(&t);
+    rd_runtime_destroy(r);
+}
+
 static void test_footstep_event_no_warp(void)
 {
     const char *mnames[3] = {"players/male_thug/head.mdx", "players/male_thug/legs.mdx", "players/male_thug/body.mdx"};
@@ -6467,6 +6596,7 @@ int main(void)
     test_explosion_ellipsoid_grenade_sphere();
     test_client_lethal_bullet_dismember();
     test_client_corpse_bullet_dismember();
+    test_corpse_close_range_and_xmas_dismember();
     test_footstep_event_no_warp();
     test_bodyque_out_of_pvs_late_claim_and_slide();
     test_explosion_horizontal_launch();

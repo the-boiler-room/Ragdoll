@@ -3990,9 +3990,10 @@ void rd_joy_flush_impacts(void)
             continue;
         entnum = m->entnum;
         if (entnum == local_ent && m->origin_is_eye) {
-            /* Synchronize local-player muzzles to the exact server-tick pose so
-             * live client prediction / post-shot mouse flicks cannot misalign or
-             * overshoot same-packet TE_BLOOD / TE_SHOTGUN hits. */
+            /* Synchronize local-player muzzle ORIGIN to the exact server-tick pose so
+             * live client prediction cannot overshoot same-packet impacts, while PRESERVING
+             * the exact cl.viewangles aim direction (server ent->s.angles[PITCH] is quantized
+             * to 15-degree steps in p_view.c, which breaks looking down at lying corpses!). */
             if (g_host.client_get_live_entity && g_host.client_get_live_entity(entnum, org, ang)) {
                 float dx = org[0] - m->origin[0], dy = org[1] - m->origin[1], dz = (org[2] + 22.0f) - m->origin[2];
                 if (dx * dx + dy * dy + dz * dz < 256.0f * 256.0f) {
@@ -4000,8 +4001,7 @@ void rd_joy_flush_impacts(void)
                     if (eye_dz < -4.0f || eye_dz > 28.0f)
                         eye_dz = 22.0f;
                     org[2] += eye_dz;
-                    ang[0] *= 3.0f;
-                    rd_mp_refresh_muzzle(&mp_tracker, entnum, org, ang);
+                    rd_mp_refresh_muzzle_origin(&mp_tracker, entnum, org);
                 }
             } else if (g_host.client_pmove_origin) {
                 g_host.client_pmove_origin(org);
