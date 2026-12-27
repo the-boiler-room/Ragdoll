@@ -166,6 +166,7 @@ int rd_runtime_actor_authored_motion(rd_runtime *,const rd_entity_key *,const do
     unsigned int frames,double distance_scale,const double external_velocity[2]);
 int rd_runtime_actor_horizontal_carrier(rd_runtime *,const rd_entity_key *,const double external_velocity[2]);
 void rd_runtime_release_horizontal(rd_runtime *,const rd_entity_key *);
+void rd_runtime_release_vertical(rd_runtime *,const rd_entity_key *);
 int rd_runtime_corpse_geometry(const rd_runtime *,const rd_entity_key *,rd_corpse_geometry *);
 int rd_runtime_birth_geometry(const rd_runtime *,const rd_entity_key *,rd_corpse_geometry *);
 int rd_runtime_opening_geometry(const rd_runtime *,const rd_death_event *,const char *const names[3],

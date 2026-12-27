@@ -466,6 +466,7 @@ static int actor_gravity(rd_physics_world *w,rd_physics_actor *a,double dt)
     double g=age<a->gravity.time1?a->gravity.gravity1:
         age<a->gravity.time1+a->gravity.time2?a->gravity.gravity2:1;
     unsigned int i;if(g!=a->gravity_last){wake_actor(a);a->gravity_last=g;}
+    if(g!=1)a->free_vertical=1;
     if(g!=1){
         wake_actor(a);
         for(i=0;i<a->rig.body_count;++i)
@@ -2159,7 +2160,7 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
                  * compliance. Otherwise gravity creates a persistent speed
                  * error even when following an unobstructed authored jump.
                  * Explicit vertical/gravity overrides release this motor. */
-                if(j==2&&!a->free_vertical)speed-=total*(w->config.gravity[j]*a->gravity_last)/(strength*denominator);
+                if(j==2&&!a->free_vertical)speed-=total*w->config.gravity[j]/(strength*denominator);
                 speed+=k*(p-dBodyGetPosition(a->bodies[0])[j])/denominator;
                 if(!finite_value(speed)||!finite_value(cfm))return 0;
                 dJointSetLMotorParam(a->root_linear,group+dParamVel,speed);

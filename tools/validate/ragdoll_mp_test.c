@@ -5536,6 +5536,176 @@ static void test_phase2_mp_netem_and_backwards_fixes(void)
     printf("ragdoll_mp_test: Phase 2 netem, 40Hz handover, backwards-kick, round-reset, and sort checks passed\n");
 }
 
+static void test_death_anim_gravity_and_rooftop_fall(void)
+{
+    static const char *const mnames[3] = {
+        "players/male_thug/head.mdx",
+        "players/male_thug/legs.mdx",
+        "players/male_thug/body.mdx"
+    };
+    static const uint32_t inv0[3] = {0u, 0u, 0u};
+    test_mdx_t mdx[3];
+    int mode;
+
+    CHECK(load_mdx(mnames[0], &mdx[0]) && load_mdx(mnames[1], &mdx[1]) && load_mdx(mnames[2], &mdx[2]),
+        "loaded male_thug mdx for rooftop/gravity regression test");
+
+    /* Modes 0 & 1: airborne male_thug death3 (knee-drop wobble, fadestart=1.9s) with impact=0
+     * must immediately drop under gravity instead of hovering off a rooftop until fade-out:
+     *   mode 0 = default gravity1=0.5 (actor_gravity releases vertical)
+     *   mode 1 = gravity1=1.0 + MP rd_runtime_release_vertical (never hovers even at full gravity) */
+    for (mode = 0; mode < 2; ++mode) {
+        rd_runtime *r = create_test_runtime(100.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, i;
+        uint32_t rf = 2u;
+        float org[3] = {0.0f, 0.0f, 500.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        float start_pos[3] = {0.0f, 0.0f, 0.0f}, end_pos[3] = {0.0f, 0.0f, 0.0f};
+        double z_drop;
+
+        CHECK(r != NULL, "rooftop test runtime created");
+        if (mode == 1) {
+            rd_physics_tuning tun;
+            rd_physics_tuning_defaults(&tun);
+            tun.animation = 2.0;
+            tun.tension[0] = 0.5;
+            tun.tension[1] = 0.5;
+            tun.damping = 0.2;
+            tun.effort = 0.5;
+            tun.gravity1 = 1.0;
+            tun.time1 = 0.5;
+            tun.gravity2 = 1.0;
+            tun.time2 = 0.5;
+            tun.freeze_time = 6.0;
+            tun.animation_absolute = 1;
+            tun.animation_fade = 1;
+            tun.animation_tracking = 1;
+            rd_runtime_set_tuning(r, &tun);
+        }
+        CHECK(rd_runtime_set_clip_fade(r, "male_thug", 266u, 293u, 1.9, 0.2) == 1,
+            "configured male_thug death3 1.9s fade window");
+
+        rd_mp_tracker_init(&t, 1u);
+        /* Seed 10Hz ticks; player runs off rooftop at z=500 with vx=200 u/s and dies with impact=0 */
+        for (i = 0; i < 3; ++i) {
+            double now = 100.0 + (double)i * 0.1;
+            org[0] = (float)(i * 20);
+            rd_mp_begin_snapshot(&t, 1000u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 0, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, now);
+            rd_runtime_frame(r, now, ++rf);
+        }
+        org[0] += 20.0f;
+        rd_mp_begin_snapshot(&t, 1003u, 100.3);
+        rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 266, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.clip != 0u && ev.impact_valid == 0u,
+            "rooftop death3 spawned with impact=0");
+        CHECK(spawn_from_binding(r, &b, &ev, mnames, mdx, 266), "spawned rooftop death3 ragdoll");
+        rd_runtime_release_horizontal(r, &ev.key);
+        if (mode == 1)
+            rd_runtime_release_vertical(r, &ev.key);
+        rd_mp_end_snapshot(&t, r, 100.3);
+        CHECK(rd_runtime_torso_origin(r, &ev.key, start_pos) == 1, "read rooftop start torso z");
+
+        /* Advance 1.0s at 60 fps (well before death3's 1.9s fade-out) with frozen server Z=500 */
+        for (i = 1; i <= 10; ++i) {
+            double t0 = 100.3 + (double)(i - 1) * 0.1;
+            double now = 100.3 + (double)i * 0.1;
+            int frame = 266 + i, sub;
+            double a_end = 0.0, a_dur = 0.1, a_avail = 0.0;
+            for (sub = 1; sub <= 5; ++sub)
+                CHECK(rd_runtime_frame(r, t0 + (double)sub * (0.1 / 6.0), ++rf) != 0, "rooftop sub-frame ok");
+            rd_mp_begin_snapshot(&t, 1003u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, frame, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            if (has_rd && rd_mp_slot_motion_timing(&t, 1u, &a_end, &a_dur, &a_avail))
+                rd_runtime_schedule_animation_motion_span(r, &b.key, &b.motion, a_end, a_dur, a_avail);
+            rd_mp_end_snapshot(&t, r, now);
+            CHECK(rd_runtime_frame(r, now, ++rf) != 0, "rooftop step ok");
+        }
+        CHECK(rd_runtime_torso_origin(r, &ev.key, end_pos) == 1, "read rooftop end torso z");
+        z_drop = (double)start_pos[2] - (double)end_pos[2];
+        printf("  rooftop death3 mode=%d clip=%u start_z=%.1fu end_z=%.1fu z_drop=%.1fu\n",
+            mode, (unsigned)ev.clip, start_pos[2], end_pos[2], z_drop);
+        CHECK(z_drop > (mode == 0 ? 200.0 : 320.0),
+            "airborne impact=0 death3 drops under gravity during animation instead of hovering");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* Mode 2: grounded running death3 (vx=240 u/s, impact=0) decelerates via floor friction
+     * instead of gliding frictionlessly across the floor while hovering. */
+    {
+        rd_runtime *r = create_test_runtime(120.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        int has_rd = 0, i;
+        uint32_t rf = 2u;
+        float org[3] = {0.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        float p_start[3] = {0.0f, 0.0f, 0.0f}, p_end[3] = {0.0f, 0.0f, 0.0f};
+        double slide_dist;
+
+        CHECK(r != NULL && rd_runtime_set_clip_fade(r, "male_thug", 266u, 293u, 1.9, 0.2) == 1,
+            "grounded death3 setup ok");
+        rd_mp_tracker_init(&t, 1u);
+        for (i = 0; i < 3; ++i) {
+            double now = 120.0 + (double)i * 0.1;
+            org[0] = (float)(i * 24);
+            rd_mp_begin_snapshot(&t, 1200u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 0, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, now);
+            rd_runtime_frame(r, now, ++rf);
+        }
+        org[0] += 24.0f;
+        rd_mp_begin_snapshot(&t, 1203u, 120.3);
+        rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, 266, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && spawn_from_binding(r, &b, &ev, mnames, mdx, 266),
+            "spawned grounded running death3 ragdoll");
+        rd_runtime_release_horizontal(r, &ev.key);
+        rd_runtime_release_vertical(r, &ev.key);
+        rd_mp_end_snapshot(&t, r, 120.3);
+        CHECK(rd_runtime_torso_origin(r, &ev.key, p_start) == 1, "read grounded start pos");
+
+        for (i = 1; i <= 15; ++i) {
+            double t0 = 120.3 + (double)(i - 1) * 0.1;
+            double now = 120.3 + (double)i * 0.1;
+            int frame = 266 + i, sub;
+            double a_end = 0.0, a_dur = 0.1, a_avail = 0.0;
+            for (sub = 1; sub <= 5; ++sub)
+                CHECK(rd_runtime_frame(r, t0 + (double)sub * (0.1 / 6.0), ++rf) != 0, "grounded sub-frame ok");
+            rd_mp_begin_snapshot(&t, 1203u + (uint32_t)i, now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 0, 255, 1, 0, frame, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            if (has_rd && rd_mp_slot_motion_timing(&t, 1u, &a_end, &a_dur, &a_avail))
+                rd_runtime_schedule_animation_motion_span(r, &b.key, &b.motion, a_end, a_dur, a_avail);
+            rd_mp_end_snapshot(&t, r, now);
+            CHECK(rd_runtime_frame(r, now, ++rf) != 0, "grounded death3 step ok");
+        }
+        CHECK(rd_runtime_torso_origin(r, &ev.key, p_end) == 1, "read grounded end pos");
+        slide_dist = (double)p_end[0] - (double)p_start[0];
+        printf("  grounded running death3 slide_dx=%.1fu end_z=%.1fu\n", slide_dist, p_end[2]);
+        /* Frictionless 240 u/s for 1.5s would glide 360u; grounded friction brakes it far below 160u. */
+        CHECK(slide_dist < 160.0,
+            "grounded running impact=0 death3 brakes via floor friction instead of air-hockey sliding");
+
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    free(mdx[0].raw);
+    free(mdx[1].raw);
+    free(mdx[2].raw);
+    printf("ragdoll_mp_test: rooftop gravity fall and grounded death-anim friction checks passed\n");
+}
+
 int main(void)
 {
     test_all_mp_models_and_clips();
@@ -5575,6 +5745,7 @@ int main(void)
     test_xmas_models_and_fades();
     test_sv_fps_40_timing_and_velocity();
     test_phase2_mp_netem_and_backwards_fixes();
+    test_death_anim_gravity_and_rooftop_fall();
 
     if (g_fails == 0) {
         printf("ragdoll_mp_test: ALL PASSED\n");

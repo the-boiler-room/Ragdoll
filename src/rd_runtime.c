@@ -2253,6 +2253,14 @@ void rd_runtime_release_horizontal(rd_runtime *r,const rd_entity_key *key)
     a->impact_velocity[0]=a->impact_velocity[1]=0;
     if(a->body)rd_physics_actor_release_horizontal(a->body);
 }
+void rd_runtime_release_vertical(rd_runtime *r,const rd_entity_key *key)
+{
+    rd_runtime_actor *a=find(r,key);
+    if(!a)return;
+    a->free_vertical=1;
+    a->impact_velocity[2]=0;
+    if(a->body)rd_physics_actor_release_vertical(a->body);
+}
 int rd_runtime_actor_authored_motion(rd_runtime *r,const rd_entity_key *key,const double *distances,
     unsigned int frames,double distance_scale,const double external_velocity[2])
 {
