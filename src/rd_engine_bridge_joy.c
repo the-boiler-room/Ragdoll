@@ -870,7 +870,7 @@ static void migrate_legacy_mp_impulses(void)
     unsigned int m, c, idx;
 
     if (!cl_ragdoll_mp_profile_ver)
-        cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "0", CVAR_ARCHIVE);
+        cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "0", 0);
     if (cl_ragdoll_mp_profile_ver && HOST_CVAR_FLOAT(cl_ragdoll_mp_profile_ver) >= 1.0f)
         return;
 
@@ -1960,7 +1960,7 @@ static void cmd_ragdoll_tuning(void)
     HOST_PRINTF("Impactscale multiplies cl_ragdoll_impulse and cl_ragdoll_maximpulse together.\n");
     for (i = 0; i < RD_FADE_PROFILES; ++i) {
         void *v = impulse_profile_cvars[i] ? impulse_profile_cvars[i]
-            : g_host.cvar_get(impulse_profiles[i].name, impulse_profiles[i].default_value, CVAR_ARCHIVE);
+            : g_host.cvar_get(impulse_profiles[i].name, impulse_profiles[i].default_value, 0);
         const char *vs = (v && HOST_CVAR_STR(v)[0]) ? HOST_CVAR_STR(v) : impulse_profiles[i].default_value;
         HOST_PRINTF("%s = %s (default %s; inherit global impulse, or away and signed vertical components)\n",
             impulse_profiles[i].name, vs, impulse_profiles[i].default_value);
@@ -2034,7 +2034,9 @@ static void cmd_ragdoll_save_tuning(void)
     if (!preset_path(path))
         return;
     for (i = 0; i < RD_PRESET_VALUES; ++i) {
-        void *v = g_host.cvar_get(preset_item_name(i), preset_item_default(i), CVAR_ARCHIVE);
+        const char *iname = preset_item_name(i);
+        void *v = g_host.cvar_get(iname, preset_item_default(i),
+            !strcmp(iname, "cl_ragdoll") ? CVAR_ARCHIVE : 0);
         const char *s = v ? HOST_CVAR_STR(v) : NULL;
         if (!v || !s || strlen(s) >= sizeof values[i]) {
             HOST_PRINTF("Preset not saved: setting text is too long or unavailable.\n");
@@ -2142,18 +2144,27 @@ static void cmd_ragdoll_restore_tuning(void)
     HOST_PRINTF("Restored ragdoll tuning: %s\n", path);
 }
 
-static void cmd_ragdoll_reset(void)
+static void reset_tuning_cvars_to_defaults(void)
 {
     unsigned int i;
-    for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i)
-        g_host.cvar_set(tune_vars[i].name, tune_vars[i].value);
+    g_host.cvar_set("cl_ragdoll_clipbrushes", "0");
+    g_host.cvar_set("cl_ragdoll_brushplanes", "32");
+    g_host.cvar_set("cl_ragdoll_brusherror", "1");
     g_host.cvar_set("cl_ragdoll_impulse", "0 0");
     g_host.cvar_set("cl_ragdoll_maximpulse", "10000");
     g_host.cvar_set("cl_ragdoll_rollingfriction", "0.002");
+    for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i)
+        g_host.cvar_set(tune_vars[i].name, tune_vars[i].value);
     for (i = 0; i < RD_FADE_PROFILES; ++i)
         g_host.cvar_set(impulse_profiles[i].name, impulse_profiles[i].default_value);
     g_host.cvar_set("cl_ragdoll_mp_profile_ver", "1");
-    HOST_CVAR_CLRMOD(cl_ragdoll_mp_profile_ver);
+    if (cl_ragdoll_mp_profile_ver)
+        HOST_CVAR_CLRMOD(cl_ragdoll_mp_profile_ver);
+}
+
+static void cmd_ragdoll_reset(void)
+{
+    reset_tuning_cvars_to_defaults();
     config_runtime = NULL;
     if (runtime)
         configure_runtime();
@@ -2169,21 +2180,26 @@ void rd_joy_init(void)
 {
     unsigned int i;
 
+    /* Only the master on/off switch persists in kpx_config.cfg; all tuning cvars
+     * stay session-only and revert to approved built-in defaults on every startup
+     * so stale config values or ad-hoc console tweaks never persist across launches. */
     cl_ragdoll = g_host.cvar_get("cl_ragdoll", "1", CVAR_ARCHIVE);
     cl_ragdoll_debug = g_host.cvar_get("cl_ragdoll_debug", "0", 0);
     cl_ragdoll_perf_log = g_host.cvar_get("cl_ragdoll_perf_log", "0", 0);
-    cl_ragdoll_clipbrushes = g_host.cvar_get("cl_ragdoll_clipbrushes", "0", CVAR_ARCHIVE);
-    cl_ragdoll_brushplanes = g_host.cvar_get("cl_ragdoll_brushplanes", "32", CVAR_ARCHIVE);
-    cl_ragdoll_brusherror = g_host.cvar_get("cl_ragdoll_brusherror", "1", CVAR_ARCHIVE);
-    cl_ragdoll_impulse = g_host.cvar_get("cl_ragdoll_impulse", "0 0", CVAR_ARCHIVE);
-    cl_ragdoll_maximpulse = g_host.cvar_get("cl_ragdoll_maximpulse", "10000", CVAR_ARCHIVE);
-    cl_ragdoll_rollingfriction = g_host.cvar_get("cl_ragdoll_rollingfriction", "0.002", CVAR_ARCHIVE);
-    cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "0", CVAR_ARCHIVE);
+    cl_ragdoll_clipbrushes = g_host.cvar_get("cl_ragdoll_clipbrushes", "0", 0);
+    cl_ragdoll_brushplanes = g_host.cvar_get("cl_ragdoll_brushplanes", "32", 0);
+    cl_ragdoll_brusherror = g_host.cvar_get("cl_ragdoll_brusherror", "1", 0);
+    cl_ragdoll_impulse = g_host.cvar_get("cl_ragdoll_impulse", "0 0", 0);
+    cl_ragdoll_maximpulse = g_host.cvar_get("cl_ragdoll_maximpulse", "10000", 0);
+    cl_ragdoll_rollingfriction = g_host.cvar_get("cl_ragdoll_rollingfriction", "0.002", 0);
+    cl_ragdoll_mp_profile_ver = g_host.cvar_get("cl_ragdoll_mp_profile_ver", "1", 0);
 
     for (i = 0; i < sizeof tune_vars / sizeof tune_vars[0]; ++i)
-        tune_vars[i].cvar = g_host.cvar_get(tune_vars[i].name, tune_vars[i].value, CVAR_ARCHIVE);
+        tune_vars[i].cvar = g_host.cvar_get(tune_vars[i].name, tune_vars[i].value, 0);
     for (i = 0; i < RD_FADE_PROFILES; ++i)
-        impulse_profile_cvars[i] = g_host.cvar_get(impulse_profiles[i].name, impulse_profiles[i].default_value, CVAR_ARCHIVE);
+        impulse_profile_cvars[i] = g_host.cvar_get(impulse_profiles[i].name, impulse_profiles[i].default_value, 0);
+
+    reset_tuning_cvars_to_defaults();
 
     g_host.cmd_add("ragdoll_status", cmd_ragdoll_status);
     g_host.cmd_add("ragdoll_reset", cmd_ragdoll_reset);

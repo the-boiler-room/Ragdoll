@@ -19,6 +19,7 @@ typedef struct {
     char name[64];
     char val[64];
     float fval;
+    int flags;
     int modified;
 } mock_cvar_t;
 
@@ -48,15 +49,16 @@ static void mock_printf(const char *fmt, ...)
 static void *mock_cvar_get(const char *name, const char *val, int flags)
 {
     int i;
-    (void)flags;
     if (!name)
         return NULL;
     if (strcmp(name, "cl_ragdoll") == 0) g_saw_cl_ragdoll = 1;
     if (strcmp(name, "cl_ragdoll_bullet_impactscale") == 0) g_saw_bullet_scale = 1;
     if (strcmp(name, "cl_ragdoll_blast_impactscale") == 0) g_saw_blast_scale = 1;
     for (i = 0; i < g_cvar_count; ++i) {
-        if (strcmp(g_cvars[i].name, name) == 0)
+        if (strcmp(g_cvars[i].name, name) == 0) {
+            g_cvars[i].flags |= flags;
             return &g_cvars[i];
+        }
     }
     if (g_cvar_count >= 512)
         return NULL;
@@ -65,6 +67,7 @@ static void *mock_cvar_get(const char *name, const char *val, int flags)
         snprintf(c->name, sizeof c->name, "%s", name);
         snprintf(c->val, sizeof c->val, "%s", val ? val : "");
         c->fval = val ? (float)atof(val) : 0.0f;
+        c->flags = flags;
         c->modified = 1;
         return c;
     }
@@ -2115,11 +2118,42 @@ int main(int argc, char **argv)
         check(api->plugin_version != NULL && api->plugin_version[0] != 0, "plugin version non-empty");
         check(api->init != NULL && api->shutdown != NULL && api->before_render != NULL, "core callbacks present");
 
+        /* Pre-seed stale legacy kpx_config.cfg tuning values before init (mirrors Qcommon_Init). */
+        mock_cvar_set("cl_ragdoll", "0");
+        mock_cvar_set("cl_ragdoll_tension", "0.05");
+        mock_cvar_set("cl_ragdoll_effort", "99");
+        mock_cvar_set("cl_ragdoll_impactscale", "7");
+        mock_cvar_set("cl_ragdoll_fadetime_male_thug_death1", "0");
+        mock_cvar_set("cl_ragdoll_impulse_male_thug_death1", "0 99");
+
         api->init();
         check(g_saw_cl_ragdoll == 1, "init registered cl_ragdoll");
         check(g_saw_bullet_scale == 1, "init registered cl_ragdoll_bullet_impactscale");
         check(g_saw_blast_scale == 1, "init registered cl_ragdoll_blast_impactscale");
         check(g_cmd_count >= 7, "init registered tuning/status commands");
+        {
+            int ci, archived_tuning = 0, cl_ragdoll_archived = 0;
+            for (ci = 0; ci < g_cvar_count; ++ci) {
+                if (strcmp(g_cvars[ci].name, "cl_ragdoll") == 0) {
+                    if (g_cvars[ci].flags & 1) cl_ragdoll_archived = 1;
+                } else if (strncmp(g_cvars[ci].name, "cl_ragdoll_", 11) == 0) {
+                    if (g_cvars[ci].flags & 1) archived_tuning++;
+                }
+            }
+            check(cl_ragdoll_archived == 1, "cl_ragdoll master switch remains CVAR_ARCHIVE");
+            check(archived_tuning == 0, "zero cl_ragdoll_* tuning cvars carry CVAR_ARCHIVE");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll") - 0.0f) < 1e-4f,
+                "init preserves user cl_ragdoll on/off preference");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll_tension") - 0.5f) < 1e-4f,
+                "init reverts stale cl_ragdoll_tension 0.05 back to 0.5");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll_effort") - 0.5f) < 1e-4f,
+                "init reverts stale cl_ragdoll_effort back to 0.5");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll_impactscale") - 1.0f) < 1e-4f,
+                "init reverts stale cl_ragdoll_impactscale back to 1");
+            check(fabsf(mock_cvar_var_value("cl_ragdoll_fadetime_male_thug_death1") - 0.2f) < 1e-4f,
+                "init reverts stale fadetime back to approved default 0.2");
+            mock_cvar_set("cl_ragdoll", "1");
+        }
 
         api->begin_snapshot(10u, 1.0);
         api->end_snapshot();
