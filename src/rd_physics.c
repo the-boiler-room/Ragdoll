@@ -3596,6 +3596,7 @@ static unsigned int compute_adaptive_substeps(const rd_physics_world *world)
     if(closing<=16.5&&max_mov<=4.0)return world->config.substeps;
     eff=(unsigned int)ceil(closing/6.35);
     if(eff<world->config.substeps)eff=world->config.substeps;
+    if(active_actors>8u&&max_mov<=3.0&&max_core<=14.5&&eff>world->config.substeps)eff=world->config.substeps;
     if(closing>50.0){if(eff>12u)eff=12u;}
     else{if(eff>8u)eff=8u;}
     return eff;
