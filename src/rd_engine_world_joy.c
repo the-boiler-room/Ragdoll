@@ -148,9 +148,17 @@ typedef struct {
 static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len)
 {
     const unsigned char *p = (const unsigned char *)data;
-    size_t i;
-    for (i = 0; i < len; ++i) {
-        h ^= (uint64_t)p[i];
+    size_t i = 0;
+    while (i + 8u <= len) {
+        uint64_t word;
+        memcpy(&word, p + i, 8u);
+        h ^= word;
+        h *= UINT64_C(1099511628211);
+        h ^= (h >> 33);
+        i += 8u;
+    }
+    while (i < len) {
+        h ^= (uint64_t)p[i++];
         h *= UINT64_C(1099511628211);
     }
     return h;

@@ -1451,7 +1451,7 @@ static int bridge_water_query(void *ctx, const double point_m[3])
     return (contents & MASK_WATER) != 0;
 }
 
-static int ensure_runtime(void)
+static int ensure_runtime_ex(uint64_t known_checksum)
 {
     rd_physics_config config;
     rd_brush_proxy_options proxy;
@@ -1678,11 +1678,24 @@ static int ensure_runtime(void)
     }
 
     configure_runtime();
+    /* Pre-warm all inline brush model proxies (doors/movers/platforms) behind the
+     * map loading screen so gameplay frames never stall lazily when movers enter PVS. */
+    {
+        int n_inlines = g_host.cm_num_inline_models ? g_host.cm_num_inline_models() : 0;
+        int m;
+        for (m = 1; m < n_inlines; ++m)
+            inline_geometry((unsigned int)m);
+    }
     active = 1;
-    active_bsp_checksum = compute_bsp_checksum();
+    active_bsp_checksum = known_checksum ? known_checksum : compute_bsp_checksum();
     if (debug_enabled())
         HOST_PRINTF("cl_ragdoll: initialized runtime (%u brushes)\n", count);
     return 1;
+}
+
+static int ensure_runtime(void)
+{
+    return ensure_runtime_ex(0u);
 }
 
 static int ensure_bindings(int needed)
@@ -2836,8 +2849,8 @@ void rd_joy_client_map(const char *mapname)
     if (worldcache_enabled() && cl_ragdoll && HOST_CVAR_FLOAT(cl_ragdoll) != 0.0f &&
         !runtime && !runtime_failed &&
         g_host.cm_num_inline_models && g_host.cm_num_inline_models() >= 1) {
-        if (ensure_runtime())
-            active_bsp_checksum = cur_csum ? cur_csum : compute_bsp_checksum();
+        if (ensure_runtime_ex(cur_csum))
+            active_bsp_checksum = cur_csum ? cur_csum : active_bsp_checksum;
     }
 }
 
