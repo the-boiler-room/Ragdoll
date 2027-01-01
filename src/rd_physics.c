@@ -5,7 +5,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <time.h>
+#endif
 
 #ifdef RD_TRACKING_DIAGNOSTICS
 static double length(const double *v);
@@ -478,6 +482,7 @@ static int actor_gravity(rd_physics_world *w,rd_physics_actor *a,double dt)
 }
 static int bounds_overlap(const double *a,const double *b)
 {return a[0]<=b[1]&&b[0]<=a[1]&&a[2]<=b[3]&&b[2]<=a[3]&&a[4]<=b[5]&&b[4]<=a[5];}
+#ifdef _WIN32
 static int __cdecl static_compare(void *context,const void *first,const void *second)
 {
     const rd_static_entry *a=(const rd_static_entry *)first,*b=(const rd_static_entry *)second;
@@ -485,6 +490,44 @@ static int __cdecl static_compare(void *context,const void *first,const void *se
     double x=a->bounds[2*axis]+a->bounds[2*axis+1],y=b->bounds[2*axis]+b->bounds[2*axis+1];
     return x<y?-1:x>y?1:a->order<b->order?-1:a->order>b->order?1:0;
 }
+#else
+static int static_entry_less(const rd_static_entry *a,const rd_static_entry *b,unsigned int axis)
+{
+    double x=a->bounds[2*axis]+a->bounds[2*axis+1],y=b->bounds[2*axis]+b->bounds[2*axis+1];
+    return x<y||(x==y&&a->order<b->order);
+}
+static void static_sort_entries(rd_static_entry *entries,unsigned int count,unsigned int axis)
+{
+    unsigned int start,end;
+    if(count<2)return;
+    start=count/2;
+    while(start>0){
+        unsigned int root=--start;
+        while(2*root+1<count){
+            unsigned int child=2*root+1,swap=root;
+            if(static_entry_less(entries+swap,entries+child,axis))swap=child;
+            if(child+1<count&&static_entry_less(entries+swap,entries+child+1,axis))swap=child+1;
+            if(swap==root)break;
+            {rd_static_entry tmp=entries[root];entries[root]=entries[swap];entries[swap]=tmp;}
+            root=swap;
+        }
+    }
+    end=count-1;
+    while(end>0){
+        unsigned int root=0;
+        {rd_static_entry tmp=entries[end];entries[end]=entries[0];entries[0]=tmp;}
+        --end;
+        while(2*root+1<=end){
+            unsigned int child=2*root+1,swap=root;
+            if(static_entry_less(entries+swap,entries+child,axis))swap=child;
+            if(child+1<=end&&static_entry_less(entries+swap,entries+child+1,axis))swap=child+1;
+            if(swap==root)break;
+            {rd_static_entry tmp=entries[root];entries[root]=entries[swap];entries[swap]=tmp;}
+            root=swap;
+        }
+    }
+}
+#endif
 static unsigned int static_build(rd_physics_world *world,unsigned int first,unsigned int count)
 {
     unsigned int index=world->static_node_count++,i,j,axis=0;rd_static_node *node=world->static_nodes+index;
@@ -497,7 +540,11 @@ static unsigned int static_build(rd_physics_world *world,unsigned int first,unsi
     node->first=first;node->count=count;
     if(count<=4)return index;
     for(j=1;j<3;++j)if(node->bounds[2*j+1]-node->bounds[2*j]>node->bounds[2*axis+1]-node->bounds[2*axis])axis=j;
+#ifdef _WIN32
     qsort_s(world->static_entries+first,count,sizeof *world->static_entries,static_compare,&axis);
+#else
+    static_sort_entries(world->static_entries+first,count,axis);
+#endif
     node->count=0;node->left=static_build(world,first,count/2);
     node->right=static_build(world,first+count/2,count-count/2);return index;
 }
@@ -2157,7 +2204,8 @@ static int tracking_motor(rd_physics_world *w,rd_physics_actor *a,unsigned int i
         double qb[4],tilt_err,launch_scale=1.0;
         const double *qref=reference_rotation(a,0);
         double up_l[3]={0.0,0.0,1.0},ub[3],uref[3],udot;
-        rotation_error(rd_dquat(dBodyGetQuaternion(a->bodies[0]),qb),qref,error);
+        rd_copy_dquat(qb,dBodyGetQuaternion(a->bodies[0]));
+        rotation_error(qb,qref,error);
         velocity=reference_angular_delta(a,0);
         for(j=0;j<a->rig.body_count;++j)if(a->bodies[j])total+=a->rig.bodies[j].mass;
         cap=total*length(w->config.gravity)*.5*a->tuning.effort*strength;
@@ -3604,8 +3652,14 @@ static unsigned int compute_adaptive_substeps(const rd_physics_world *world)
 
 static uint64_t profile_ticks(void)
 {
+#ifdef _WIN32
     LARGE_INTEGER now;
     return QueryPerformanceCounter(&now)?(uint64_t)now.QuadPart:0;
+#else
+    struct timespec ts;
+    return clock_gettime(CLOCK_MONOTONIC,&ts)==0?
+        (uint64_t)ts.tv_sec*UINT64_C(1000000000)+(uint64_t)ts.tv_nsec:0;
+#endif
 }
 
 int rd_physics_tick_owned(rd_physics_world *world,rd_physics_retire_fn retire,void *context)

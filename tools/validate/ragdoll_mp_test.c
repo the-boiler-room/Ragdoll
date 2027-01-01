@@ -17,6 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <strings.h>
+#define _stricmp strcasecmp
+#endif
 
 static int g_fails = 0;
 
@@ -58,7 +62,7 @@ static const char *find_test_main_dir(void)
         FILE *pf;
         if (!candidates[i])
             continue;
-        snprintf(probe, sizeof probe, "%s\\players\\male_thug\\head.mdx", candidates[i]);
+        snprintf(probe, sizeof probe, "%s/players/male_thug/head.mdx", candidates[i]);
         pf = fopen(probe, "rb");
         if (pf) {
             fclose(pf);
@@ -78,7 +82,7 @@ static int load_mdx(const char *rel_name, test_mdx_t *out)
     int32_t hdr[23];
     memset(out, 0, sizeof *out);
     snprintf(out->name, sizeof out->name, "%s", rel_name);
-    snprintf(path, sizeof path, "%s\\%s", find_test_main_dir(), rel_name);
+    snprintf(path, sizeof path, "%s/%s", find_test_main_dir(), rel_name);
     f = fopen(path, "rb");
     if (!f)
         return 0;

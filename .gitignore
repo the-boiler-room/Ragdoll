@@ -1,4 +1,5 @@
 build-opt/
+deps/
 *.obj
 *.pdb
 *.ilk

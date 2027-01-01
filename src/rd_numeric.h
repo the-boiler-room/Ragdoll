@@ -22,7 +22,10 @@ static void rd_numeric_end(unsigned int saved)
     _controlfp_s(&current,saved,_MCW_PC|_MCW_RC);
 }
 #endif
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+static unsigned int rd_numeric_begin(void) { return 0; }
+static void rd_numeric_end(unsigned int saved) { (void)saved; }
 #else
-#error The optional ragdoll numeric boundary is validated only for MSVC x86.
+#error The optional ragdoll numeric boundary requires SSE2/binary64 or MSVC x86.
 #endif
 #endif

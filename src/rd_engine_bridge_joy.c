@@ -34,7 +34,15 @@ void rd_joy_set_host(const kpx_ragdoll_host_t *host)
 #define HOST_PRINTF(...)     do { if (g_host.com_printf) g_host.com_printf(__VA_ARGS__); } while (0)
 #define rd_vec_copy(s, d)    do { (d)[0] = (s)[0]; (d)[1] = (s)[1]; (d)[2] = (s)[2]; } while (0)
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
+#define _stricmp strcasecmp
+#endif
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -71,7 +79,62 @@ static uint32_t perf_count;
 static uint32_t perf_seq;
 static int perf_was_enabled;
 static char perf_last_val[512];
+#ifdef _WIN32
 static LARGE_INTEGER perf_qpc_freq;
+#endif
+
+static uint64_t rd_perf_now_ticks(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER q;
+    return QueryPerformanceCounter(&q) ? (uint64_t)q.QuadPart : 0;
+#else
+    struct timespec ts;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) == 0
+        ? (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec
+        : 0;
+#endif
+}
+
+static double rd_perf_ticks_freq(void)
+{
+#ifdef _WIN32
+    if (perf_qpc_freq.QuadPart <= 0)
+        QueryPerformanceFrequency(&perf_qpc_freq);
+    return (perf_qpc_freq.QuadPart > 0) ? (double)perf_qpc_freq.QuadPart : 0.0;
+#else
+    return 1e9;
+#endif
+}
+
+static unsigned long rd_current_pid(void)
+{
+#ifdef _WIN32
+    return (unsigned long)GetCurrentProcessId();
+#else
+    return (unsigned long)getpid();
+#endif
+}
+
+static int rd_replace_file(const char *src, const char *dst)
+{
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 1 : 0;
+#else
+    return rename(src, dst) == 0 ? 1 : 0;
+#endif
+}
+
+static void *rd_module_symbol(void *mod_handle, const char *name)
+{
+    if (!mod_handle || !name)
+        return NULL;
+#ifdef _WIN32
+    return (void *)GetProcAddress((HMODULE)mod_handle, name);
+#else
+    return dlsym(mod_handle, name);
+#endif
+}
 
 static int perf_val_enabled(const char *s)
 {
@@ -153,7 +216,8 @@ static int perf_log_flush(const char *explicit_path, int report)
             HOST_PRINTF("cl_ragdoll_perf_log: no samples buffered\n");
         return 0;
     }
-    if (fopen_s(&f, path, "wb") != 0 || !f) {
+    f = fopen(path, "wb");
+    if (!f) {
         if (report)
             HOST_PRINTF("cl_ragdoll_perf_log: cannot write %s\n", path);
         return 0;
@@ -2154,8 +2218,9 @@ static void cmd_ragdoll_save_tuning(void)
         }
         memcpy(values[i], s, strlen(s) + 1);
     }
-    snprintf(temp, sizeof temp, "%s.tmp-%lu", path, (unsigned long)GetCurrentProcessId());
-    if (fopen_s(&file, temp, "wb") != 0 || !file) {
+    snprintf(temp, sizeof temp, "%s.tmp-%lu", path, rd_current_pid());
+    file = fopen(temp, "wb");
+    if (!file) {
         HOST_PRINTF("Cannot write ragdoll preset %s\n", path);
         return;
     }
@@ -2170,7 +2235,7 @@ static void cmd_ragdoll_save_tuning(void)
         ok = 0;
     if (fclose(file) != 0)
         ok = 0;
-    if (!ok || !MoveFileExA(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!ok || !rd_replace_file(temp, path)) {
         remove(temp);
         HOST_PRINTF("Preset not saved; previous file retained: %s\n", path);
         return;
@@ -2190,7 +2255,8 @@ static void cmd_ragdoll_restore_tuning(void)
     int ok = 1;
     if (!preset_path(path))
         return;
-    if (fopen_s(&file, path, "rb") != 0 || !file) {
+    file = fopen(path, "rb");
+    if (!file) {
         HOST_PRINTF("No readable ragdoll preset: %s\n", path);
         return;
     }
@@ -2204,7 +2270,7 @@ static void cmd_ragdoll_restore_tuning(void)
         count = 28u;
     else if (!strcmp(line, "Kingpin ragdoll tuning 2\n") || !strcmp(line, "Kingpin ragdoll tuning 2\r\n"))
         count = 146u;
-    else if (sscanf_s(line, "Kingpin ragdoll tuning 3 %u %c", &count, &extra, 1u) != 1)
+    else if (sscanf(line, "Kingpin ragdoll tuning 3 %u %c", &count, &extra) != 1)
         ok = 0;
 
     if (!count || count > RD_PRESET_VALUES)
@@ -2639,7 +2705,7 @@ void rd_joy_attach_renderer(void *reflib_hinstance)
     renderer = NULL;
     if (!reflib_hinstance)
         return;
-    query = (rd_renderer_query_fn)GetProcAddress((HMODULE)reflib_hinstance, "KP_RagdollRendererAPI");
+    query = (rd_renderer_query_fn)rd_module_symbol(reflib_hinstance, "KP_RagdollRendererAPI");
     if (query) {
         const rd_renderer_api *api = query(RD_BRIDGE_VERSION, sizeof(rd_renderer_api));
         if (rd_renderer_api_valid(api))
@@ -2662,7 +2728,7 @@ void rd_joy_attach_game(void *game_hinstance)
     game = NULL;
     if (!game_hinstance)
         return;
-    query = (rd_game_query_fn)GetProcAddress((HMODULE)game_hinstance, "KP_RagdollGameAPI");
+    query = (rd_game_query_fn)rd_module_symbol(game_hinstance, "KP_RagdollGameAPI");
     if (query) {
         const rd_game_api *api = query(RD_BRIDGE_VERSION, sizeof(rd_game_api));
         if (rd_game_api_valid(api))
@@ -3592,22 +3658,21 @@ void rd_joy_before_render(double cl_time_sec, const void *entities, int count)
                 perf_log_flush(perf_last_val, 0);
         }
         if (perf_on) {
-            LARGE_INTEGER q0, q1;
-            if (perf_qpc_freq.QuadPart <= 0)
-                QueryPerformanceFrequency(&perf_qpc_freq);
+            uint64_t q0, q1;
+            double qfreq = rd_perf_ticks_freq();
             if (!perf_was_enabled || strcmp(perf_last_val, perf_str) != 0)
                 snprintf(perf_last_val, sizeof perf_last_val, "%s", perf_str);
             perf_was_enabled = 1;
-            QueryPerformanceCounter(&q0);
+            q0 = rd_perf_now_ticks();
             advanced = rd_runtime_frame(runtime, scene_time, scene_serial);
-            QueryPerformanceCounter(&q1);
-            if (advanced && perf_qpc_freq.QuadPart > 0) {
+            q1 = rd_perf_now_ticks();
+            if (advanced && qfreq > 0.0) {
                 unsigned int fsteps = 0u, fsub = 0u;
                 int fskip = 0;
                 rd_runtime_last_step_info(runtime, &fsteps, &fsub, &fskip);
                 if (fsteps > 0u || fskip) {
                     uint32_t sim = 0u, frz = 0u;
-                    double frame_us = (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)perf_qpc_freq.QuadPart;
+                    double frame_us = (double)(q1 - q0) * 1e6 / qfreq;
                     double step_us = (fsteps > 0u) ? (frame_us / (double)fsteps) : frame_us;
                     uint32_t substeps = (fsteps > 0u) ? (uint32_t)((fsub + fsteps / 2u) / fsteps) : 0u;
                     rd_runtime_population(runtime, &sim, &frz);

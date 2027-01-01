@@ -46,7 +46,15 @@ static const kpx_ragdoll_plugin_t g_ragdoll_plugin_api = {
     rd_joy_actor_position
 };
 
-__declspec(dllexport) const kpx_ragdoll_plugin_t *KPX_GetRagdollPluginAPI(const kpx_ragdoll_host_t *host)
+#if defined(_WIN32)
+#define RD_PLUGIN_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) && __GNUC__ >= 4
+#define RD_PLUGIN_EXPORT __attribute__((visibility("default")))
+#else
+#define RD_PLUGIN_EXPORT
+#endif
+
+RD_PLUGIN_EXPORT const kpx_ragdoll_plugin_t *KPX_GetRagdollPluginAPI(const kpx_ragdoll_host_t *host)
 {
     if (!host || host->abi_version != KPX_RAGDOLL_PLUGIN_ABI ||
         host->struct_bytes < (uint32_t)offsetof(kpx_ragdoll_host_t, client_enum_inline_entities))

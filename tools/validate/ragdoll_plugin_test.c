@@ -1,5 +1,28 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#define RD_TEST_EXPORT __declspec(dllexport)
+typedef HMODULE rd_dynlib_t;
+static rd_dynlib_t rd_dynlib_open(const char *path) { return LoadLibraryA(path); }
+static void *rd_dynlib_sym(rd_dynlib_t lib, const char *name) { return (void *)GetProcAddress(lib, name); }
+static void rd_dynlib_close(rd_dynlib_t lib) { if (lib) FreeLibrary(lib); }
+static void *rd_dynlib_self(void) { return (void *)GetModuleHandleA(NULL); }
+#else
+#include <dlfcn.h>
+#include <stddef.h>
+#include <strings.h>
+#define _stricmp strcasecmp
+#if defined(__GNUC__) && __GNUC__ >= 4
+#define RD_TEST_EXPORT __attribute__((visibility("default")))
+#else
+#define RD_TEST_EXPORT
+#endif
+typedef void *rd_dynlib_t;
+static rd_dynlib_t rd_dynlib_open(const char *path) { return dlopen(path, RTLD_NOW); }
+static void *rd_dynlib_sym(rd_dynlib_t lib, const char *name) { return dlsym(lib, name); }
+static void rd_dynlib_close(rd_dynlib_t lib) { if (lib) dlclose(lib); }
+static void *rd_dynlib_self(void) { return dlopen(NULL, RTLD_NOW); }
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -238,7 +261,7 @@ static int mock_fs_load(const char *path, void **buf)
     }
     if ((g_mock_fs_mode == MOCK_FS_PAK || g_mock_fs_mode == MOCK_FS_STOCK) && g_mock_stock_dir[0]) {
         char full[640];
-        snprintf(full, sizeof full, "%s\\%s", g_mock_stock_dir, path);
+        snprintf(full, sizeof full, "%s/%s", g_mock_stock_dir, path);
         if (read_file_bytes(full, &raw, &len)) {
             if (buf)
                 *buf = raw;
@@ -553,7 +576,7 @@ static const rd_renderer_api g_mock_renderer = {
     mock_ren_sample_mdx
 };
 
-__declspec(dllexport) const rd_renderer_api *KP_RagdollRendererAPI(uint32_t version, uint32_t bytes)
+RD_TEST_EXPORT const rd_renderer_api *KP_RagdollRendererAPI(uint32_t version, uint32_t bytes)
 {
     if (version != RD_BRIDGE_VERSION || bytes < sizeof g_mock_renderer)
         return NULL;
@@ -583,7 +606,7 @@ static int load_test_mdx_set(void)
         FILE *pf;
         if (!candidates[i])
             continue;
-        snprintf(probe, sizeof probe, "%s\\players\\male_thug\\head.mdx", candidates[i]);
+        snprintf(probe, sizeof probe, "%s/players/male_thug/head.mdx", candidates[i]);
         pf = fopen(probe, "rb");
         if (pf) {
             fclose(pf);
@@ -601,7 +624,7 @@ static int load_test_mdx_set(void)
         long sz;
         int32_t hdr[23];
         snprintf(g_mdx[i].name, sizeof g_mdx[i].name, "%s", rels[i]);
-        snprintf(path, sizeof path, "%s\\%s", base_dir, rels[i]);
+        snprintf(path, sizeof path, "%s/%s", base_dir, rels[i]);
         f = fopen(path, "rb");
         if (!f)
             return 0;
@@ -692,7 +715,7 @@ static void run_spectator_camera_tests(const kpx_ragdoll_plugin_t *api)
     g_client_active = 1;
     g_now = 10.0;
     g_sframe = 100;
-    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->attach_renderer(rd_dynlib_self());
     api->client_map("spectator_test");
     api->set_clientinfo_models(-1, "male_thug", NULL);
     for (step = 0; step < 8; ++step)
@@ -889,7 +912,7 @@ static void run_inline_brush_tests(const kpx_ragdoll_plugin_t *api)
     memset(g_mock_inlines, 0, sizeof g_mock_inlines);
     g_client_active = 1;
     mock_cvar_set("cl_ragdoll", "1");
-    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->attach_renderer(rd_dynlib_self());
     api->set_clientinfo_models(1, "players/male_thug/", NULL);
     api->set_clientinfo_models(2, "players/male_thug/", NULL);
     api->client_map("maps/team_embm_b10.bsp");
@@ -1262,7 +1285,7 @@ static void run_fredz_and_hd_compat_tests(const kpx_ragdoll_plugin_t *api)
     g_sframe = 400;
     mock_cvar_set("cl_ragdoll", "1");
     mock_cvar_set("cl_ragdoll_client_dismember", "1");
-    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->attach_renderer(rd_dynlib_self());
     api->client_map("maps/synth_hd_test.bsp");
 
     for (i = 0; i < 3; ++i)
@@ -1505,7 +1528,7 @@ static void run_crash_vip_plugin_tests(const kpx_ragdoll_plugin_t *api)
     g_client_active = 1;
     mock_cvar_set("cl_ragdoll", "1");
     mock_cvar_set("cl_ragdoll_client_dismember", "1");
-    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->attach_renderer(rd_dynlib_self());
 
     for (vi = 0; vi < 2; ++vi) {
         unsigned char *r0 = NULL, *r1 = NULL, *r2 = NULL;
@@ -1620,7 +1643,7 @@ static void run_xmas_plugin_tests(const kpx_ragdoll_plugin_t *api)
     g_client_active = 1;
     mock_cvar_set("cl_ragdoll", "1");
     mock_cvar_set("cl_ragdoll_client_dismember", "1");
-    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->attach_renderer(rd_dynlib_self());
 
     for (si = 0; si < 6; ++si) {
         char p0[128], p1[128], p2[128], mapname[64];
@@ -1733,7 +1756,7 @@ static void run_sv_fps_40_plugin_tests(const kpx_ragdoll_plugin_t *api)
     g_mesh_override_count = 0;
 
     api->disconnect();
-    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->attach_renderer(rd_dynlib_self());
     api->client_map("sv_fps_40_test");
     api->set_clientinfo_models(-1, "male_thug", NULL);
     for (i = 0; i < 8; ++i)
@@ -1857,7 +1880,7 @@ static void run_phase2_lifecycle_and_camera_tests(const kpx_ragdoll_plugin_t *ap
     g_client_active = 1;
     g_now = 900.0;
     g_sframe = 9000;
-    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->attach_renderer(rd_dynlib_self());
     api->client_map("maps/p2_lifecycle.bsp");
     api->set_clientinfo_models(0, "players/male_thug/", NULL);
 
@@ -1893,7 +1916,7 @@ static void run_phase2_lifecycle_and_camera_tests(const kpx_ragdoll_plugin_t *ap
             }
         }
     }
-    api->attach_renderer((void *)GetModuleHandleA(NULL));
+    api->attach_renderer(rd_dynlib_self());
     g_now += 0.05; g_sframe++;
     api->scene_clear(); g_render_ent_count = 0;
     g_mesh_override_count = 0;
@@ -2043,21 +2066,25 @@ static void run_phase2_lifecycle_and_camera_tests(const kpx_ragdoll_plugin_t *ap
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
     const char *dll_path = (argc > 1 && argv[1][0]) ? argv[1] : "build-opt\\ragdoll.dll";
-    HMODULE mod;
+#else
+    const char *dll_path = (argc > 1 && argv[1][0]) ? argv[1] : "build-opt/linux/ragdoll.so";
+#endif
+    rd_dynlib_t mod;
     kpx_ragdoll_get_api_fn get_api;
     kpx_ragdoll_host_t host;
     const kpx_ragdoll_plugin_t *api;
 
-    mod = LoadLibraryA(dll_path);
-    check(mod != NULL, "LoadLibraryA loads ragdoll.dll");
+    mod = rd_dynlib_open(dll_path);
+    check(mod != NULL, "loads ragdoll shared library");
     if (!mod)
         return 1;
 
-    get_api = (kpx_ragdoll_get_api_fn)GetProcAddress(mod, "KPX_GetRagdollPluginAPI");
+    get_api = (kpx_ragdoll_get_api_fn)rd_dynlib_sym(mod, "KPX_GetRagdollPluginAPI");
     check(get_api != NULL, "KPX_GetRagdollPluginAPI export present");
     if (!get_api) {
-        FreeLibrary(mod);
+        rd_dynlib_close(mod);
         return 1;
     }
 
@@ -2169,7 +2196,7 @@ int main(int argc, char **argv)
         api->shutdown();
     }
 
-    FreeLibrary(mod);
+    rd_dynlib_close(mod);
     if (g_fails == 0) {
         printf("ragdoll_plugin_test: ALL PASSED\n");
         return 0;
