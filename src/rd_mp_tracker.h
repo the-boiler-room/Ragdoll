@@ -136,6 +136,8 @@ typedef struct {
     float alive_scale;
     double alive_time;
     char alive_model_names[3][128];
+    int preframe_hold_frame;
+    double preframe_hold_start;
 } rd_mp_slot_state;
 
 typedef struct {

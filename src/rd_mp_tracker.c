@@ -475,6 +475,21 @@ static int find_death_clip_for_asset(const rd_runtime_asset *asset, int frame, c
     return 0;
 }
 
+static int is_adjacent_death_preframe(const rd_runtime_asset *asset,
+    const rd_runtime_clip *clip, int frame)
+{
+    uint32_t i;
+    if (!asset || !clip || frame < 0)
+        return 0;
+    if (clip->last_frame <= clip->first_frame + 2u || (uint32_t)frame != clip->last_frame)
+        return 0;
+    for (i = 0; i < asset->clip_count; ++i) {
+        if (asset->clips[i].first_frame == (uint32_t)frame + 1u)
+            return 1;
+    }
+    return 0;
+}
+
 static const rd_runtime_asset *find_asset_any_rig(const rd_runtime *r, const char *const names[3], uint32_t *out_rig)
 {
     static const uint32_t rigs[7] = {
@@ -1499,6 +1514,18 @@ int rd_mp_observe_entity(
             (vec3_dist(origin, s->origin) > 192.0f);
         if (teleported || !in_death) {
             park_detached_corpse(t, s, t->now);
+        } else if (clip && clip->id != s->clip) {
+            if ((t->now - s->birth_time) <= 0.25 &&
+                s->anim_frame == s->anim_prev_frame &&
+                (uint32_t)frame == clip->first_frame) {
+                rd_runtime_remove(r, &s->key);
+                s->has_actor = 0;
+                memset(s->client_invisible, 0, sizeof s->client_invisible);
+                memset(s->limb_damage, 0, sizeof s->limb_damage);
+                slot_reused = 1;
+            } else {
+                park_detached_corpse(t, s, t->now);
+            }
         }
     }
 
@@ -1535,6 +1562,24 @@ int rd_mp_observe_entity(
     if (!s->has_actor && !claimed && in_death && asset && clip) {
         prev_in_death = (s->active && strcmp(s->model_names[0], model_names[0]) == 0)
             ? find_death_clip_for_asset(asset, s->frame, &prev_clip) : 0;
+        if (is_player && is_adjacent_death_preframe(asset, clip, frame)) {
+            int recently_alive = (s->active && !prev_in_death &&
+                    (t->now - s->last_seen_time) <= 0.35) ||
+                (s->has_alive_state && (t->now - s->alive_time) <= 0.35);
+            if (recently_alive) {
+                if (s->preframe_hold_frame != frame || t->now < s->preframe_hold_start) {
+                    s->preframe_hold_frame = frame;
+                    s->preframe_hold_start = t->now;
+                }
+                if ((t->now - s->preframe_hold_start) <= 0.15) {
+                    s->seen_this_frame = 1;
+                    s->last_seen_time = t->now;
+                    return 0;
+                }
+            }
+        }
+        s->preframe_hold_frame = 0;
+        s->preframe_hold_start = 0.0;
         if (!prev_in_death || slot_reused || (s->active && prev_clip && prev_clip->id != clip->id)) {
             uint32_t rig = found_rig ? found_rig : RD_RIG_THUG;
             float v_pre[3] = {0.0f, 0.0f, 0.0f};
@@ -2117,6 +2162,8 @@ int rd_mp_observe_entity(
         snprintf(s->model_names[i], sizeof s->model_names[i], "%s", model_names[i]);
     }
     if (is_player && !in_death) {
+        s->preframe_hold_frame = 0;
+        s->preframe_hold_start = 0.0;
         s->has_alive_state = 1;
         s->alive_tick = t->server_tick;
         s->alive_skinnum = skinnum;

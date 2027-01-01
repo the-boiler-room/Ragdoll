@@ -6578,6 +6578,169 @@ static void test_grounded_death_anim_strength_and_ledge_fall(void)
     printf("ragdoll_mp_test: grounded death-anim strength, friction braking, and ledge-fall checks passed\n");
 }
 
+static void test_40hz_preframe_death_guard_and_recovery(void)
+{
+    static const char *const mnames[3] = {
+        "players/male_thug/head.mdx",
+        "players/male_thug/legs.mdx",
+        "players/male_thug/body.mdx"
+    };
+    const uint32_t inv0[3] = {0u, 0u, 0u};
+    test_mdx_t mdx[3];
+    int ok_mdx;
+
+    ok_mdx = load_mdx(mnames[0], &mdx[0]) &&
+             load_mdx(mnames[1], &mdx[1]) &&
+             load_mdx(mnames[2], &mdx[2]);
+    CHECK(ok_mdx, "loaded male_thug mdx for 40hz preframe guard test");
+    if (!ok_mdx)
+        return;
+
+    /* 1. Unpatched 40 Hz Crash server sends FRAME_death3_01-1 (265 == death2_16) for 3 ticks (75ms)
+     * before advancing to 266 (death3_01). Tracker must hold spawning until 266, preserve the
+     * lethal bullet hit + alive velocity, and keep the ragdoll upright during opening death3. */
+    {
+        rd_runtime *r = create_test_runtime(10.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        float org[3] = {0.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        float shooter[3] = {-120.0f, 0.0f, 46.0f}, shooter_ang[3] = {0.0f, 0.0f, 0.0f};
+        float hitpt[3] = {0.0f, 0.0f, 42.0f};
+        float dir[3] = {1.0f, 0.0f, 0.0f}, p_mid[3] = {0};
+        int has_rd = 0, i;
+        uint32_t tick = 100u, rf = 2u;
+
+        CHECK(r != NULL, "created runtime for 40hz preframe hold");
+        rd_runtime_set_clip_fade(r, "male_thug", 266u, 293u, 1.9, 0.2);
+        rd_mp_tracker_init(&t, 1u);
+        rd_mp_tracker_set_sv_fps(&t, 40);
+
+        for (i = 0; i < 8; ++i) {
+            double now = 10.0 + (double)i * 0.025;
+            org[0] = (float)i * 2.0f;
+            rd_mp_begin_snapshot(&t, tick++, now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 16, 255, 1, 0, 10, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            rd_mp_end_snapshot(&t, r, now);
+            rd_runtime_frame(r, now, ++rf);
+        }
+        hitpt[0] = org[0];
+        rd_mp_record_muzzle(&t, 2, shooter, shooter_ang, 1, 0, 10.175);
+        rd_mp_bullet_impact_ex(&t, r, 1, hitpt, dir, 1, 20.0, tick, 1, 10.175);
+
+        /* 3 bogus preframe ticks at 265 (death2_16 == FRAME_death3_01 - 1) */
+        for (i = 0; i < 3; ++i) {
+            double now = 10.200 + (double)i * 0.025;
+            rd_mp_begin_snapshot(&t, tick++, now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 16, 255, 1, 0, 265, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            CHECK(has_rd == 0, "40hz preframe 265 defers ragdoll spawn instead of spawning flat");
+            rd_mp_end_snapshot(&t, r, now);
+            rd_runtime_frame(r, now, ++rf);
+        }
+
+        /* Tick 4: true death3_01 (266) arrives -> must spawn upright with bullet impact intact */
+        rd_mp_begin_snapshot(&t, tick++, 10.275);
+        rd_mp_observe_entity(&t, r, 1u, 1, 16, 255, 1, 0, 266, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1, "ragdoll spawns cleanly once true death3_01 arrives");
+        CHECK(ev.clip == 4u && b.motion.frame == 266,
+            "deferred spawn selects death3 at frame 266");
+        CHECK(ev.impact_valid == 1u, "lethal bullet hit preserved across 75ms preframe hold");
+        CHECK(spawn_from_binding(r, &b, &ev, mnames, mdx, 266), "spawned upright death3 actor");
+        rd_mp_end_snapshot(&t, r, 10.275);
+
+        for (i = 1; i <= 5; ++i) {
+            double now = 10.275 + (double)i * 0.1;
+            double a_end = 0.0, a_dur = 0.1, a_avail = 0.0;
+            rd_mp_begin_snapshot(&t, tick + (uint32_t)(i * 4), now);
+            rd_mp_observe_entity(&t, r, 1u, 1, 16, 255, 1, 0, 266 + i, org, org[2], ang, 0.0f,
+                inv0, mnames, &b, &ev, &has_rd);
+            if (has_rd && rd_mp_slot_motion_timing(&t, 1u, &a_end, &a_dur, &a_avail))
+                rd_runtime_schedule_animation_motion_span(r, &b.key, &b.motion, a_end, a_dur, a_avail);
+            rd_mp_end_snapshot(&t, r, now);
+            rd_runtime_frame(r, now, ++rf);
+        }
+        CHECK(rd_runtime_torso_origin(r, &ev.key, p_mid) == 1, "read mid-death3 torso height");
+        CHECK(p_mid[2] >= 26.0f, "deferred death3 stays upright at t=0.5s instead of collapsing flat");
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 2. Entering PVS directly on bogus preframe 249 (death1_19) then advancing to 250 (death2_01)
+     * 50ms later must discard the bogus flat actor without parking a ghost corpse and respawn cleanly. */
+    {
+        rd_runtime *r = create_test_runtime(20.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        float org[3] = {0.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        int has_rd = 0;
+        rd_entity_key k0;
+
+        CHECK(r != NULL, "created runtime for PVS-entry clip recovery");
+        rd_mp_tracker_init(&t, 1u);
+
+        rd_mp_begin_snapshot(&t, 200u, 20.0);
+        rd_mp_observe_entity(&t, r, 3u, 1, 16, 255, 3, 0, 249, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.clip == 1u && spawn_from_binding(r, &b, &ev, mnames, mdx, 249),
+            "PVS-entry on 249 spawns immediately without prior alive state");
+        k0 = ev.key;
+        rd_mp_end_snapshot(&t, r, 20.0);
+
+        rd_mp_begin_snapshot(&t, 202u, 20.05);
+        rd_mp_observe_entity(&t, r, 3u, 1, 16, 255, 3, 0, 250, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.clip == 3u && b.motion.frame == 250 &&
+              ev.key.generation != k0.generation,
+            "advancing 249->250 within 0.25s replaces bogus flat actor with fresh death2");
+        CHECK(t.detached[0].active == 0, "bogus preframe actor is removed without parking ghost corpse");
+        rd_mp_end_snapshot(&t, r, 20.05);
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    /* 3. Timeout safety: if a server stays stuck on 293 (death3_28) past 0.15s, spawn instead of hanging. */
+    {
+        rd_runtime *r = create_test_runtime(30.0);
+        rd_mp_tracker t;
+        rd_scene_binding b;
+        rd_death_event ev;
+        float org[3] = {0.0f, 0.0f, 24.0f}, ang[3] = {0.0f, 0.0f, 0.0f};
+        int has_rd = 0;
+
+        CHECK(r != NULL, "created runtime for preframe timeout fallback");
+        rd_mp_tracker_init(&t, 1u);
+
+        rd_mp_begin_snapshot(&t, 300u, 30.0);
+        rd_mp_observe_entity(&t, r, 4u, 1, 16, 255, 4, 0, 10, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        rd_mp_end_snapshot(&t, r, 30.0);
+
+        rd_mp_begin_snapshot(&t, 301u, 30.025);
+        rd_mp_observe_entity(&t, r, 4u, 1, 16, 255, 4, 0, 293, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 0, "293 initially held on first tick");
+        rd_mp_end_snapshot(&t, r, 30.025);
+
+        rd_mp_begin_snapshot(&t, 309u, 30.225);
+        rd_mp_observe_entity(&t, r, 4u, 1, 16, 255, 4, 0, 293, org, org[2], ang, 0.0f,
+            inv0, mnames, &b, &ev, &has_rd);
+        CHECK(has_rd == 1 && ev.clip == 4u,
+            "stuck 293 spawns cleanly once 0.15s preframe hold expires");
+        rd_mp_end_snapshot(&t, r, 30.225);
+        rd_mp_tracker_destroy(&t);
+        rd_runtime_destroy(r);
+    }
+
+    free(mdx[0].raw);
+    free(mdx[1].raw);
+    free(mdx[2].raw);
+    printf("ragdoll_mp_test: 40hz preframe death guard and recovery checks passed\n");
+}
+
 int main(void)
 {
     test_all_mp_models_and_clips();
@@ -6623,6 +6786,7 @@ int main(void)
     test_root_balance_collapse_no_flip_after_knockdown();
     test_thin_wall_birth_and_impact_no_straddle();
     test_grounded_death_anim_strength_and_ledge_fall();
+    test_40hz_preframe_death_guard_and_recovery();
 
     if (g_fails == 0) {
         printf("ragdoll_mp_test: ALL PASSED\n");
